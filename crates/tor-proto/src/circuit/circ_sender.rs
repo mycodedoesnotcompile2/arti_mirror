@@ -242,6 +242,17 @@ impl Stream for CircuitRxReceiver {
 
         let res = task::ready!(inner.cell_rx.poll_next_unpin(cx));
 
+        if res.is_none() {
+            // The cell queue has ended, so the CircuitRxSender is gone.  It may have
+            // sent DESTROY (which also closes the cell queue) *after* we polled
+            // destroy_rx above, so check again: otherwise that DESTROY would be lost,
+            // and the circuit would only see the end of the stream.  (#2642)
+            if let Poll::Ready(Ok(destroy)) = inner.destroy_rx.poll_unpin(cx) {
+                self.0 = None;
+                return Poll::Ready(Some(AnyChanMsg::Destroy(destroy)));
+            }
+        }
+
         // Our CircuitRxSender impl will never send DESTROY messages
         // on the cell_rx queue (they're always sent via the oneshot channel)
         debug_assert!(!matches!(res, Some(AnyChanMsg::Destroy(_))));
@@ -480,6 +491,32 @@ pub(crate) mod test {
             // And we've reached EOS
             assert_eos!(tx, rx);
         });
+    }
+
+    /// A DESTROY sent while `poll_next` is running (after it checked for DESTROY,
+    /// before it saw the cell queue close) must not be lost.  (#2642)
+    ///
+    /// The window is tiny, so we race a sending thread against a busy-polling receiver many times.
+    #[test]
+    fn destroy_racing_poll_is_not_lost() {
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        for _ in 0..10_000 {
+            let (mut tx, mut rx) = fake_mpsc(BUFFER_SIZE);
+            let sender = std::thread::spawn(move || {
+                futures::executor::block_on(tx.send(destroy_msg(DestroyReason::HIBERNATING)))
+                    .unwrap();
+            });
+            let msg = loop {
+                if let Poll::Ready(msg) = rx.poll_next_unpin(&mut noop_cx) {
+                    break msg;
+                }
+            };
+            sender.join().unwrap();
+            assert!(
+                matches!(msg, Some(AnyChanMsg::Destroy(_))),
+                "lost DESTROY: got {msg:?}"
+            );
+        }
     }
 
     #[test]
