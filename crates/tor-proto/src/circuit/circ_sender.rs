@@ -243,7 +243,8 @@ impl Stream for CircuitRxReceiver {
         let res = task::ready!(inner.cell_rx.poll_next_unpin(cx));
 
         if res.is_none() {
-            // The cell queue has ended, so the CircuitRxSender is gone.  It may have
+            // The cell queue has ended: usually because the CircuitRxSender is gone
+            // (memquota reclaim can also collapse the queue).  The sender may have
             // sent DESTROY (which also closes the cell queue) *after* we polled
             // destroy_rx above, so check again: otherwise that DESTROY would be lost,
             // and the circuit would only see the end of the stream.  (#2642)
@@ -313,6 +314,9 @@ impl CircuitRxSender {
         if let AnyChanMsg::Destroy(d) = msg {
             let inner = self.take_inner()?;
 
+            // DESTROY must be on the oneshot before cell_tx (dropped with `inner`
+            // at the end of this block) closes the cell queue: poll_next relies on
+            // this ordering when it re-checks destroy_rx.  (#2642)
             if inner.destroy_tx.send(d).is_err() {
                 return Err(SendError::Disconnected);
             }
@@ -330,6 +334,8 @@ impl CircuitRxSender {
     fn try_send(&mut self, msg: AnyChanMsg) -> Result<(), SendError> {
         if let AnyChanMsg::Destroy(d) = msg {
             let inner = self.take_inner()?;
+            // As in send(): DESTROY goes on the oneshot before `inner` (and so cell_tx)
+            // is dropped.  (#2642)
             return inner
                 .destroy_tx
                 .send(d)
