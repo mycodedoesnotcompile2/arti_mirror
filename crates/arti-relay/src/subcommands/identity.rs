@@ -57,20 +57,14 @@ fn generate_identity(keymgr: &KeyMgr, overwrite: bool) -> anyhow::Result<()> {
     let ed_spec = RelayIdentityKeypairSpecifier::new();
     let rsa_spec = RelayIdentityRsaKeypairSpecifier::new();
 
-    let exists = keymgr.get::<RelayIdentityKeypair>(&ed_spec)?.is_some()
-        || keymgr.get::<RelayIdentityRsaKeypair>(&rsa_spec)?.is_some();
-    if exists && !overwrite {
-        anyhow::bail!("Identity keys already exist. Use --overwrite to replace them");
-    }
-
     let mut rng = tor_llcrypto::rng::CautiousRng;
     let selector = KeystoreSelector::default();
     keymgr
         .generate::<RelayIdentityKeypair>(&ed_spec, selector, &mut rng, overwrite)
-        .context("Failed to generate the Ed25519 identity key")?;
+        .context("Failed to generate the Ed25519 identity key (use --overwrite to replace it)")?;
     keymgr
         .generate::<RelayIdentityRsaKeypair>(&rsa_spec, selector, &mut rng, overwrite)
-        .context("Failed to generate the RSA identity key")?;
+        .context("Failed to generate the RSA identity key (use --overwrite to replace it)")?;
 
     Ok(())
 }
