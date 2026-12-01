@@ -104,6 +104,7 @@ enum ExecSuccess {
         /// descriptors.
         // TODO DIRMIRROR: Is the use of a Timestamp, opposed to an Instant,
         // sensible as the return type?
+        // XXX: Remove Option wrapper.
         restart_time: Option<Timestamp>,
     },
 }
@@ -365,12 +366,6 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         data: &ConsensusBoundData<T>,
         now: Timestamp,
     ) -> Result<State, DatabaseError> {
-        // Perform the TTL check at first.
-        // XXX: Do not do this check inside determine_state().
-        if now > data.ttl() {
-            return Ok(State::End);
-        }
-
         // Determine the state primarily upon ActiveConsensus combined with
         // a few database queries, as well as the current time of course.
         let state = match &data.consensus {
@@ -475,6 +470,13 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         // criteria: Needs write transaction, needs read transaction, needs
         // pool, needs no database access.
 
+        // If the TTL has been surpassed, we signal a finish immediately and
+        // instruct the caller to start again asap while re-initializing the
+        // ConsensusBoundData.
+        if now > data.ttl() {
+            return Ok(ExecSuccess::Finished { restart_time: None });
+        }
+
         // TODO: Should we return DatabaseError or something like
         // StateDeterminationError?  Either way, both cases should be seriously
         // fatal.
@@ -487,16 +489,10 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
             State::AuthCerts => self.auth_certs(pool, data, endpoint, now).await,
             State::StoreConsensus => self.store_consensus(pool, data, now, rng),
             State::Descriptors => self.descriptors(pool, data, endpoint, now).await,
-
-            // TODO 2881: Right now, determine_state() transitions to State::End
-            // if the ttl has been surpassed or if we are complete.  Change this
-            // so that the ttl check happens outside of it.
             State::End => {
-                let restart_time = match data.ttl() {
-                    ttl if ttl <= now => Some(ttl),
-                    _ => None,
-                };
-                return Ok(ExecSuccess::Finished { restart_time });
+                return Ok(ExecSuccess::Finished {
+                    restart_time: Some(data.ttl()),
+                });
             }
         };
 
