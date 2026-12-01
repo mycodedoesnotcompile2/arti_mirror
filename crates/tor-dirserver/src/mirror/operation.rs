@@ -104,8 +104,7 @@ enum ExecSuccess {
         /// descriptors.
         // TODO DIRMIRROR: Is the use of a Timestamp, opposed to an Instant,
         // sensible as the return type?
-        // XXX: Remove Option wrapper.
-        restart_time: Option<Timestamp>,
+        restart_time: Timestamp,
     },
 }
 
@@ -474,7 +473,9 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         // instruct the caller to start again asap while re-initializing the
         // ConsensusBoundData.
         if now > data.ttl() {
-            return Ok(ExecSuccess::Finished { restart_time: None });
+            return Ok(ExecSuccess::Finished {
+                restart_time: data.ttl(),
+            });
         }
 
         // TODO: Should we return DatabaseError or something like
@@ -491,7 +492,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
             State::Descriptors => self.descriptors(pool, data, endpoint, now).await,
             State::End => {
                 return Ok(ExecSuccess::Finished {
-                    restart_time: Some(data.ttl()),
+                    restart_time: data.ttl(),
                 });
             }
         };
