@@ -328,7 +328,9 @@ impl<T: FlavoredConsensusUnverified> ConsensusBoundData<T> {
     /// [`ConsensusBoundData::creation_time`] + [`UNVERIFIED_TTL`].
     fn ttl(&self) -> Timestamp {
         match self.consensus {
-            ActiveConsensus::None | ActiveConsensus::Unverified(..) => self.creation_time + UNVERIFIED_TTL,
+            ActiveConsensus::None | ActiveConsensus::Unverified(..) => {
+                self.creation_time + UNVERIFIED_TTL
+            }
             ActiveConsensus::Verified(meta) => meta.serve_until,
         }
     }
@@ -819,7 +821,9 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         // filter and split the large HashMap into multiple ones.  It should be
         // secure because the inner closure has the return error type of
         // DatabaseError, meaning only these fatal errors can return early.
-        db::rw_tx(pool, |tx| D::insert(self, tx, &mut data.futile, downloads, endpoint))??;
+        db::rw_tx(pool, |tx| {
+            D::insert(self, tx, &mut data.futile, downloads, endpoint)
+        })??;
 
         // If no progress, return with an error.  We can do so here because
         // we have finally marked descriptors as futile.
@@ -1611,10 +1615,7 @@ mod test {
             stream.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        engine
-            .fetch_consensus(&mut data, &[saddr])
-            .await
-            .unwrap();
+        engine.fetch_consensus(&mut data, &[saddr]).await.unwrap();
         match &data.consensus {
             ActiveConsensus::Unverified(_consensus, raw) => {
                 assert_eq!(raw, testdata2::current_consensus_ns().2);
@@ -1633,11 +1634,8 @@ mod test {
         let pool = testdata2::test_db();
         let mut data = ConsensusBoundData::new(testdata2::valid_system_time().into());
         data.consensus = ActiveConsensus::<Plain>::Unverified(
-            parse2::parse_netdoc(&ParseInput::new(
-                testdata2::current_consensus_ns().2,
-                "",
-            ))
-            .unwrap(),
+            parse2::parse_netdoc(&ParseInput::new(testdata2::current_consensus_ns().2, ""))
+                .unwrap(),
             testdata2::current_consensus_ns().2.to_owned(),
         );
         let mut engine = static_engine();
