@@ -262,16 +262,19 @@ pub(crate) mod test {
             tor_netdoc::testdata_live::netstatus_vote_unverified().inspect_unverified();
         let sig_hashes = &sigs.hashes;
 
-        let votes = (0..n_votes)
-            .map(move |vnum| {
-                let mut vote = vote_base.clone();
-                populate_md_digests_for_method(method, &mut vote);
-                edit_vote(vnum, &mut vote).expect("vote edit failed");
-                let nick: Nickname = format!("A{vnum}").parse().unwrap();
-                (vote, nick)
-            })
-            .collect_vec();
-
+        #[allow(clippy::useless_conversion)]
+        {
+            let votes = (0..n_votes)
+                .into_iter()
+                .map(move |vnum| {
+                    let mut vote = vote_base.clone();
+                    populate_md_digests_for_method(method, &mut vote);
+                    edit_vote(vnum, &mut vote).expect("vote edit failed");
+                    let nick: Nickname = format!("A{vnum}").parse().unwrap();
+                    (vote, nick)
+                })
+                .collect_vec();
+        }
         let output = compute_consensus_from_votes_method(
             method,
             n_authorities,
