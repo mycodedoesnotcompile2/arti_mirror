@@ -33,12 +33,16 @@ pub enum Error {
         peer: LoggedChanTarget,
     },
 
-    /// It took too long for us to establish this connection.
+    /// The handshake for an outgoing channel timed out.
     #[error("Channel for {peer} timed out")]
     ChanTimeout {
         /// Who we were trying to talk to
         peer: LoggedChanTarget,
     },
+
+    /// The handshake for an incoming channel timed out.
+    #[error("Incoming channel timed out")]
+    IncomingChanTimeout,
 
     /// A protocol error while making a channel
     #[error("Protocol error while opening a channel with {peer}")]
@@ -177,6 +181,7 @@ impl tor_error::HasKind for Error {
         use tor_proto::Error as ProtoErr;
         match self {
             E::ChanTimeout { .. }
+            | E::IncomingChanTimeout
             | E::Io { .. }
             | E::Proto {
                 source: ProtoErr::ChanIoErr(_),
@@ -226,6 +231,8 @@ impl tor_error::HasRetryTime for Error {
         match self {
             // We can retry this action immediately; there was already a time delay.
             E::ChanTimeout { .. } => RT::Immediate,
+
+            E::IncomingChanTimeout => RT::Immediate,
 
             // These are worth retrying in a little while.
             //

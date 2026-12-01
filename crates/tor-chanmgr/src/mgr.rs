@@ -256,7 +256,7 @@ pub(crate) struct ChanMgrMetrics {
     pub(crate) inbound_channels_built_failure_unusable_target: metrics::Counter,
     /// Number of inbound channels that we tried to build but had an [`Error::PendingFailed`] error.
     pub(crate) inbound_channels_built_failure_pending_failed: metrics::Counter,
-    /// Number of inbound channels that we tried to build but had an [`Error::ChanTimeout`] error.
+    /// Number of inbound channel builds that failed with an [`Error::ChanTimeout`] or [`Error::IncomingChanTimeout`] error.
     pub(crate) inbound_channels_built_failure_chan_timeout: metrics::Counter,
     /// Number of inbound channels that we tried to build but had an [`Error::Proto`] error.
     pub(crate) inbound_channels_built_failure_proto: metrics::Counter,
@@ -419,7 +419,7 @@ impl ChanMgrMetrics {
             Err(Error::PendingFailed { .. }) => self
                 .inbound_channels_built_failure_pending_failed
                 .increment(1),
-            Err(Error::ChanTimeout { .. }) => self
+            Err(Error::ChanTimeout { .. } | Error::IncomingChanTimeout) => self
                 .inbound_channels_built_failure_chan_timeout
                 .increment(1),
             Err(Error::Proto { .. }) => self.inbound_channels_built_failure_proto.increment(1),
