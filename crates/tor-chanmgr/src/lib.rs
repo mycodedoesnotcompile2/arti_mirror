@@ -323,7 +323,20 @@ impl<R: Runtime> ChanMgr<R> {
         src: Sensitive<std::net::SocketAddr>,
         stream: <R as tor_rtcompat::NetStreamProvider>::Stream,
     ) -> Result<Arc<Channel>> {
-        let result = self.mgr.handle_incoming(src, stream).await;
+        use tor_rtcompat::SleepProviderExt;
+
+        // TODO: Revisit this timeout value and whether it should be configurable.
+        // Allow some margin over the existing client-side channel-building timeouts.
+        const INCOMING_CHANNEL_TIMEOUT: Duration = Duration::from_secs(12);
+
+        let result = self
+            .runtime
+            .timeout(
+                INCOMING_CHANNEL_TIMEOUT,
+                self.mgr.handle_incoming(src, stream),
+            )
+            .await
+            .unwrap_or(Err(Error::IncomingChanTimeout));
 
         #[cfg(feature = "metrics")]
         self.mgr.metrics.increment_inbound_channels_built(&result);
