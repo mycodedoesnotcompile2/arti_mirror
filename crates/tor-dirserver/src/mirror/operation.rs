@@ -86,29 +86,73 @@ const DESCRIPTOR_LIMIT: Option<u64> = Some(92);
 /// The endpoint(s) of a download authority identifying it.
 type DownloadAuthority = [SocketAddr];
 
-/// An error while performing a request at a directory authority.
+/// Successful return from [`StaticEngine::execute()`].
+///
+/// It indicates how the caller should proceed.
+enum ExecSuccess {
+    /// We made progress and should continue immediately with the same instance
+    /// of [`ConsensusBoundData`].
+    Continue,
+
+    /// We must discard the [`ConsensusBoundData`] before the next run and must
+    /// optionally wait until `restart_time` in the case that it is [`Some`].
+    Finished {
+        /// The point in time at which we should start again.
+        ///
+        /// Might be [`None`] if our time limit for serving the current
+        /// consensus was reached prior to us being able to fully download all
+        /// descriptors.
+        // TODO DIRMIRROR: Is the use of a Timestamp, opposed to an Instant,
+        // sensible as the return type?
+        restart_time: Timestamp,
+    },
+}
+
+/// Error from [`StaticEngine::execute()`].
+///
+/// Might or might not be fatal, as determined by [`ExecError::disposition()`].
 #[derive(Debug, Error)]
-#[non_exhaustive]
-pub(crate) enum AuthorityRequestError {
-    /// TCP connection to the endpoint failed.
-    #[error("tcp connection error: {0}")]
+enum ExecError {
+    /// TCP connection failure.
+    #[error("TCP connection failure: {0}")]
     TcpConnect(std::io::Error),
 
     /// [`tor_dirclient`] failed at performing the request.
-    ///
-    /// This usually indicates some failures in HTTP/1.0, such as the response
-    /// not being valid HTTP/1.0; although Tor generally has some specialities
-    /// here and there with regard to this, hence why we have dirclient in the
-    /// first place.
     #[error("dirclient error: {0}")]
     Request(Box<tor_dirclient::RequestFailedError>),
 
-    /// A response does not make semantic sense.
+    /// Incorrect number of documents received.  May happen if we request one
+    /// consensus but end up obtaining two.
     ///
-    /// This for example may include cases where we got more netdocs than we
-    /// requested for.
-    #[error("response error: {0}")]
-    Response(&'static str),
+    /// The surrounding error context provides more information about the
+    /// requested document.
+    #[error("incorrect number of documents received: want={want}, have={have}")]
+    IncorrectQuantityReceived {
+        /// Number of netdocs we expect.
+        want: usize,
+        /// Number of netdocs we got instead.
+        have: usize,
+    },
+
+    /// An unparseable netdoc was received.
+    // TODO DIRMIRROR: Include at least a part of the netdoc in this error msg.
+    #[error("unparseable netdoc received: {err}")]
+    UnparseableNetdocReceived {
+        /// The netdoc as it was received.
+        raw: String,
+        /// The reason on why we were unable to parse it.
+        err: ParseError,
+    },
+
+    /// A netdoc is cryptographically invalid.
+    // TODO DIRMIRROR: Include at least a part of the netdoc in this error msg.
+    #[error("cryptographically invalid netdoc found: {err}")]
+    InvalidNetdocReceived {
+        /// The original unverified netdoc for debug information.
+        unverified: String,
+        /// The reason why the verification failed.
+        err: VerifyFailed,
+    },
 
     /// A request led to no progress being made.
     ///
@@ -121,43 +165,31 @@ pub(crate) enum AuthorityRequestError {
     #[error("request resulted in no progress")]
     NoRequestedDocumentsReturned,
 
-    /// An internal error.
-    #[error("internal error")]
-    Bug(#[from] tor_error::Bug),
-}
-
-impl From<tor_dirclient::RequestFailedError> for AuthorityRequestError {
-    fn from(value: tor_dirclient::RequestFailedError) -> Self {
-        Self::Request(Box::new(value))
-    }
-}
-
-/// An error related to an operation in the dirmirror FSM.
-//
-// TODO: Rename this to MirrorOperationError.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub(crate) enum OperationError {
-    /// Request to a directory authority failed.
-    #[error("authority request error: {0}")]
-    AuthorityRequest(#[from] AuthorityRequestError),
-
-    /// Access to the database failed for good.
+    /// Error accessing the database, almost always fatal.
     #[error("database error: {0}")]
     Database(#[from] DatabaseError),
 
-    /// Verificaton of a network document has failed.
-    ///
-    /// This also includes checks for timeliness.
-    ///
-    /// We do not consider this fatal but simply discard the unverified network
-    /// document.
-    #[error("verification error: {0}")]
-    VerifyFailed(#[from] VerifyFailed),
-
-    /// An internal error.
-    #[error("Internal error")]
+    /// An internal error that should not have happened.
+    #[error("internal error: {0}")]
     Bug(#[from] tor_error::Bug),
+}
+
+/// Fatal error token type returned by [`ExecError::disposition()`].
+struct ErrorIsFatal;
+
+impl ExecError {
+    /// Determines whether the [`ExecError`] is fatal or not.
+    fn disposition(&self) -> Result<(), ErrorIsFatal> {
+        match &self {
+            Self::TcpConnect(..)
+            | Self::Request(..)
+            | Self::IncorrectQuantityReceived { .. }
+            | Self::UnparseableNetdocReceived { .. }
+            | Self::InvalidNetdocReceived { .. }
+            | Self::NoRequestedDocumentsReturned => Ok(()),
+            Self::Database(..) | Self::Bug(..) => Err(ErrorIsFatal),
+        }
+    }
 }
 
 /// The various states for the [`StaticEngine`].
@@ -185,8 +217,14 @@ enum State {
     /// authority.
     Descriptors,
 
-    /// Hibernate because nothing is left.
-    Hibernate,
+    /// Final end state signalizing that the FSM is finished.
+    ///
+    /// What this means is that no further processing is done, such as because
+    /// we have downloaded all descriptors.
+    ///
+    /// The caller should drop [`ConsensusBoundData`] and wait a given time, as
+    /// implied by [`ExecSuccess`].
+    End,
 }
 
 /// The execution engine for the finite state machine.
@@ -251,51 +289,68 @@ struct StaticEngine<T> {
 ///   at any time without data loss, such as content-addressable caches.
 ///   These caches must be pure in the sense that a cache miss must always
 ///   return the same result as a cache hit and vice versa.
-//
-// TODO DIRMIRROR: This is probably better of as a struct instead of an enum.
 #[derive(Debug, Clone)]
-enum ConsensusBoundData<T: FlavoredConsensusUnverified> {
-    /// No state is loaded in memory at the moment.
+struct ConsensusBoundData<T: FlavoredConsensusUnverified> {
+    /// The consensus we are currently serving.
+    consensus: ActiveConsensus<T>,
+
+    /// Descriptors we refuse to download further.
+    ///
+    /// Yes, we want to reset this after every FSM run.
+    futile: Box<FutileDescriptors>,
+
+    /// The point in time when this struct was created.
+    ///
+    /// We are using this to have an anchor for calculating the time to live
+    /// in the case we have never been able to bootstrap a consensus in the
+    /// first place.
+    ///
+    /// Right now, this is a [`Timestamp`] instead of an Instant because it
+    /// is used for a purpose similar to [`ConsensusMeta::serve_until`] which is
+    /// also of the same type.
+    // TODO DIRMIRROR: Perhaps we should re-evaluate the type(s) used for this.
+    creation_time: Timestamp,
+}
+
+impl<T: FlavoredConsensusUnverified> ConsensusBoundData<T> {
+    /// Creates a new instance of [`ConsensusBoundData`].
+    fn new(now: Timestamp) -> ConsensusBoundData<T> {
+        Self {
+            consensus: ActiveConsensus::None,
+            futile: Default::default(),
+            creation_time: now,
+        }
+    }
+
+    /// Returns the time until the current consensus shall be served.
+    ///
+    /// Intercepts from either [`ConsensusMeta::serve_until`] or
+    /// [`ConsensusBoundData::creation_time`] + [`UNVERIFIED_TTL`].
+    fn ttl(&self) -> Timestamp {
+        match self.consensus {
+            ActiveConsensus::None | ActiveConsensus::Unverified(..) => {
+                self.creation_time + UNVERIFIED_TTL
+            }
+            ActiveConsensus::Verified(meta) => meta.serve_until,
+        }
+    }
+}
+
+/// The consensus that is currently actively served.
+///
+/// This is stored as an enum because the FSM can track a consensus in multiple
+/// stages which are mutually exclusive to each other.
+#[derive(Debug, Clone)]
+enum ActiveConsensus<T: FlavoredConsensusUnverified> {
+    /// At start, nothing downloaded or checked yet.
     None,
 
-    /// We have downloaded a consensus but it is not yet verified.
-    Unverified {
-        /// The unverified parsed consensus we have.
-        consensus: T,
+    /// Downloaded and parsed a consensus but we have not verified it yet.
+    Unverified(T, String),
 
-        /// The unparsed raw consensus we have.
-        raw: String,
-
-        /// When to stop dealing with this consensus and download again.
-        ///
-        /// Useful to have in order to not stuck forever in a verification
-        /// loop, i.e. due to unavailable authentication certificates, etc.
-        ttl: Timestamp,
-    },
-
-    /// We have downloaded and verified a consensus.
-    Verified {
-        /// The verified consensus we have.
-        ///
-        /// Contained in this structure because it is the only way we can
-        /// uniquely identify a consensus, which is crucial for operation, as
-        /// things like the `ttl` are derived from it.
-        ///
-        /// While methods like [`ConsensusMeta::query`] would probably also
-        /// work correctly, relying on them feels rather wrong, as they were
-        /// not made to be pure.
-        consensus: ConsensusMeta<T>,
-
-        /// When to stop dealing with this consensus and fetching a new one.
-        ttl: Timestamp,
-
-        /// Descriptors we refuse to further download.
-        ///
-        /// Right now, this state gets cleaned, everytime we restart or obtain
-        /// a new consensus.  This is probably okay, as we most likely do not
-        /// want to store it on disk.
-        futile: Box<FutileDescriptors>,
-    },
+    /// Consensus exists verified in the database and we are actively processing
+    /// it.
+    Verified(ConsensusMeta<T>),
 }
 
 impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
@@ -310,15 +365,15 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         data: &ConsensusBoundData<T>,
         now: Timestamp,
     ) -> Result<State, DatabaseError> {
-        // Determine the state primarily upon ConsensusBoundData combined with
+        // Determine the state primarily upon ActiveConsensus combined with
         // a few database queries, as well as the current time of course.
-        let state = match data {
-            // ConsensusBoundData::None means that we currently have no
+        let state = match &data.consensus {
+            // ActiveConsensus::None means that we currently have no
             // consensus in memory.  This may be the case because we just
             // started up or because we just downloaded, validated, and inserted
             // a consensus into the database and reset ConsensusBoundData to
             // None afterwards.
-            ConsensusBoundData::None => {
+            ActiveConsensus::None => {
                 // Check whether there is a valid consensus in the database at all.
                 match self.recent_consensus(tx, now)? {
                     // Some consensus means we can load it.
@@ -329,11 +384,11 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
                 }
             }
 
-            // ConsensusBoundData::Unverified means that we recently downloaded
+            // ActiveConsensus::Unverified means that we recently downloaded
             // a consensus through State::FetchConsensus.  It is not fully
             // validated yet and we may not even be able due to missing
             // authority certificates.
-            ConsensusBoundData::Unverified { consensus, ttl, .. } if now < *ttl => {
+            ActiveConsensus::Unverified(consensus, ..) => {
                 let certs_already = self.certs_already(tx, now)?;
                 match consensus.can_verify(self.authorities.v3idents(), &certs_already) {
                     // We can verify and insert the consensus.
@@ -341,9 +396,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
 
                     // We will never be able to verify the consensus, better
                     // times may come ...
-                    Err(ConsensusVerifiabilityError::InsufficientTrustedSigners) => {
-                        State::Hibernate
-                    }
+                    Err(ConsensusVerifiabilityError::InsufficientTrustedSigners) => State::End,
 
                     // We need to fetch more authority certificates from the
                     // network.
@@ -351,18 +404,12 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
                 }
             }
 
-            ConsensusBoundData::Unverified { .. } => State::FetchConsensus,
-
-            // ConsensusBoundData::Verified means that we have successfully
+            // ActiveConsensus::Verified means that we have successfully
             // loaded a recent valid consensus from the database using
             // State::LoadConsensus.  Depending on this, we download the missing
             // network documents (descriptors) from a directory authority, if
             // any.
-            ConsensusBoundData::Verified {
-                consensus,
-                ttl,
-                futile,
-            } => {
+            ActiveConsensus::Verified(meta) => {
                 // See if there are any missing descriptors that are not Refused
                 // yet.  It is important to not exclude the NotFound descriptors
                 // here because they may be available at a different authority.
@@ -383,27 +430,17 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
                 // errors, we should do something about it, as in macros and/or
                 // traits.
                 let (missing_routers, missing_micros, missing_extras) = (
-                    consensus.missing_routers(tx, futile.routers.refused(), Some(1))?,
-                    consensus.missing_micros(tx, futile.micros.refused(), Some(1))?,
-                    consensus.missing_extras(tx, futile.extras.refused(), Some(1))?,
+                    meta.missing_routers(tx, data.futile.routers.refused(), Some(1))?,
+                    meta.missing_micros(tx, data.futile.micros.refused(), Some(1))?,
+                    meta.missing_extras(tx, data.futile.extras.refused(), Some(1))?,
                 );
 
-                if *ttl <= now {
-                    // The ttl has been surpassed, download a new
-                    // consensus.  It is very important TO NOT transition to
-                    // State::LoadConsensus here, because the current consensus
-                    // may still be valid but not fresh anymore, in which case
-                    // State::LoadConsensus will continue to obtain it from the
-                    // database until valid-after has been surpassed, which is
-                    // most definitely not what we want.
-                    State::FetchConsensus
-                } else if missing_routers.is_empty()
+                if missing_routers.is_empty()
                     && missing_micros.is_empty()
                     && missing_extras.is_empty()
                 {
-                    // All queues are empty, meaning we are done, until ttl
-                    // ends.
-                    State::Hibernate
+                    // All queues are empty, meaning we are done.
+                    State::End
                 } else {
                     // The ttl has not been surpassed and we have stuff
                     // to download, so we need to obtain the descriptors.
@@ -426,11 +463,20 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         endpoint: &DownloadAuthority,
         now: Timestamp,
         rng: &mut R,
-    ) -> Result<(), OperationError> {
+    ) -> Result<ExecSuccess, ExecError> {
         // TODO DIRMIRROR: Right now, we pass around the pool object which is
         // not very nice.  Instead, we should match based on the following
         // criteria: Needs write transaction, needs read transaction, needs
         // pool, needs no database access.
+
+        // If the TTL has been surpassed, we signal a finish immediately and
+        // instruct the caller to start again asap while re-initializing the
+        // ConsensusBoundData.
+        if now > data.ttl() {
+            return Ok(ExecSuccess::Finished {
+                restart_time: data.ttl(),
+            });
+        }
 
         // TODO: Should we return DatabaseError or something like
         // StateDeterminationError?  Either way, both cases should be seriously
@@ -438,29 +484,33 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         let state = db::read_tx(pool, |tx| self.determine_state(tx, data, now))??;
         debug!("state is {state}");
 
-        match state {
-            State::LoadConsensus => self.load_consensus(pool, data, now, rng),
-            State::FetchConsensus => Ok(self.fetch_consensus(data, endpoint, now).await?),
+        let res = match state {
+            State::LoadConsensus => self.load_consensus(pool, data, now),
+            State::FetchConsensus => self.fetch_consensus(data, endpoint).await,
             State::AuthCerts => self.auth_certs(pool, data, endpoint, now).await,
-            State::StoreConsensus => self.store_consensus(pool, data, now),
+            State::StoreConsensus => self.store_consensus(pool, data, now, rng),
             State::Descriptors => self.descriptors(pool, data, endpoint, now).await,
-            State::Hibernate => self.hibernate(data, now).await,
-        }
+            State::End => {
+                return Ok(ExecSuccess::Finished {
+                    restart_time: data.ttl(),
+                });
+            }
+        };
+
+        res.map(|()| ExecSuccess::Continue)
     }
 
     /// Executes [`State::LoadConsensus`].
     ///
     /// This method does the following:
     /// * Load the most recent valid consensus from the database.
-    /// * Compute the ttl for it.
     /// * Compute the missing descriptors for it.
-    fn load_consensus<R: Rng>(
+    fn load_consensus(
         &self,
         pool: &Pool<SqliteConnectionManager>,
         data: &mut ConsensusBoundData<T>,
         now: Timestamp,
-        rng: &mut R,
-    ) -> Result<(), OperationError> {
+    ) -> Result<(), ExecError> {
         // Load the most recent valid consensus from the database.
         //
         // If there is no consensus, we should have not entered the state, which
@@ -470,14 +520,8 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         // leaves too much room for wrong/weird behavior.
         let consensus = db::read_tx(pool, |tx| self.recent_consensus(tx, now))??
             .ok_or_else(|| internal!("database externally modified?"))?;
-        let ttl = consensus.ttl(rng);
-        let futile = Box::new(FutileDescriptors::default());
 
-        *data = ConsensusBoundData::Verified {
-            consensus,
-            ttl,
-            futile,
-        };
+        data.consensus = ActiveConsensus::Verified(consensus);
         Ok(())
     }
 
@@ -488,8 +532,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         &self,
         data: &mut ConsensusBoundData<T>,
         endpoint: &DownloadAuthority,
-        now: Timestamp,
-    ) -> Result<(), AuthorityRequestError> {
+    ) -> Result<(), ExecError> {
         // Obtain the consensus.
         let (raw, consensus) = self
             .send_request(endpoint, ConsensusRequest::new(T::flavor()))
@@ -498,9 +541,10 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
 
         // Check for the correct number of results.
         if consensus.len() != 1 {
-            return Err(AuthorityRequestError::Response(
-                "invalid number of consensus?",
-            ));
+            Err(ExecError::IncorrectQuantityReceived {
+                want: 1,
+                have: consensus.len(),
+            })?;
         }
         let (consensus, start, end) = match consensus.pop_front().expect("pop failed?") {
             (Ok(consensus), start, end) => (consensus, start, end),
@@ -511,22 +555,20 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
             // TODO DIRMIRROR: Return a more descriptive error; ideally in
             // all places where only one document was returned and that document
             // failed to parse.
-            (Err(_), _, _) => {
-                return Err(AuthorityRequestError::Response(
-                    "invalid consensus received",
-                ));
-            }
+            (Err(err), _, _) => Err(ExecError::UnparseableNetdocReceived {
+                raw: raw.clone(),
+                err,
+            })?,
         };
         let raw = raw[start..end].to_string();
 
-        let ttl = now + UNVERIFIED_TTL;
+        // TODO DIRMIRROR: Ideally, we should check here whether or not we
+        // already have that consensus in the database and return a no progress
+        // error if that is the case, so we handle consensus computation
+        // failures properly.  This probably requires more thought though.
 
         // And store it.
-        *data = ConsensusBoundData::Unverified {
-            consensus,
-            raw,
-            ttl,
-        };
+        data.consensus = ActiveConsensus::Unverified(consensus, raw);
 
         Ok(())
     }
@@ -539,18 +581,18 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         data: &mut ConsensusBoundData<T>,
         endpoint: &DownloadAuthority,
         now: Timestamp,
-    ) -> Result<(), OperationError> {
+    ) -> Result<(), ExecError> {
         let certs_already = db::read_tx(pool, |tx| self.certs_already(tx, now))??;
 
         // Obtain the missing authority certificate identifiers.
-        let missing = match data {
-            ConsensusBoundData::Unverified { consensus, .. } => {
+        let missing = match &data.consensus {
+            ActiveConsensus::Unverified(consensus, ..) => {
                 match consensus.can_verify(self.authorities.v3idents(), &certs_already) {
                     Err(ConsensusVerifiabilityError::MissingAuthCerts { missing, .. }) => missing,
-                    _ => return Err(OperationError::Bug(internal!("we have all auth certs"))),
+                    _ => Err(ExecError::Bug(internal!("we have all auth certs")))?,
                 }
             }
-            _ => return Err(OperationError::Bug(internal!("data is not unverified"))),
+            _ => Err(ExecError::Bug(internal!("data is not unverified")))?,
         };
 
         // Compose the request.
@@ -620,7 +662,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         // i.e. the authority only returned certificates we were not interested
         // in.
         if certs.is_empty() {
-            Err(AuthorityRequestError::NoRequestedDocumentsReturned)?;
+            Err(ExecError::NoRequestedDocumentsReturned)?;
         }
 
         // Finally, insert them all into the database.
@@ -635,22 +677,23 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
     }
 
     /// Verifies a consensus and inserts it into the database.
-    fn store_consensus(
+    fn store_consensus<R: Rng>(
         &self,
         pool: &Pool<SqliteConnectionManager>,
         data: &mut ConsensusBoundData<T>,
         now: Timestamp,
-    ) -> Result<(), OperationError> {
-        // It is fine to replace data with ConsensusBoundData::None because in
+        rng: &mut R,
+    ) -> Result<(), ExecError> {
+        // It is fine to replace data with ActiveConsensus::None because in
         // both cases, the following state of this will always be LoadConsensus
         // or FetchConsensus, both of them no longer requiring the previous data.
         //
         // Yes, we want to explicitly discard this in the case of a recoverable
         // error in order to retry again by fetching a new consensus from a
         // different authority.
-        let (unverified, raw) = match mem::replace(data, ConsensusBoundData::None) {
-            ConsensusBoundData::Unverified { consensus, raw, .. } => (consensus, raw),
-            _ => return Err(OperationError::Bug(internal!("data is not unverified"))),
+        let (unverified, raw) = match mem::replace(&mut data.consensus, ActiveConsensus::None) {
+            ActiveConsensus::Unverified(consensus, raw) => (consensus, raw),
+            _ => Err(ExecError::Bug(internal!("data is not unverified")))?,
         };
 
         // TODO DIRMIRROR: Somewhere in here, we should generate the consensus
@@ -659,14 +702,20 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
 
         db::rw_tx(pool, |tx| {
             let certs_already = self.certs_already(tx, now)?;
-            let (verified, sigs) = self.verify_consensus(unverified, &certs_already, now)?;
+            let (verified, sigs) = self
+                .verify_consensus(unverified, &certs_already, now)
+                .map_err(|err| ExecError::InvalidNetdocReceived {
+                    unverified: raw.clone(),
+                    err,
+                })?;
             ConsensusMeta::<T>::insert(
                 tx,
                 self.encodings.iter().copied(),
                 (&verified, &sigs),
                 &raw,
+                rng,
             )?;
-            Ok::<_, OperationError>(())
+            Ok::<_, ExecError>(())
         })?
     }
 
@@ -678,7 +727,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         data: &mut ConsensusBoundData<T>,
         endpoint: &DownloadAuthority,
         now: Timestamp,
-    ) -> Result<(), OperationError> {
+    ) -> Result<(), ExecError> {
         match T::flavor() {
             ConsensusFlavor::Plain => {
                 // TODO DIRMIRROR: Add extras.
@@ -695,7 +744,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         data: &mut ConsensusBoundData<T>,
         endpoint: &DownloadAuthority,
         now: Timestamp,
-    ) -> Result<(), OperationError> {
+    ) -> Result<(), ExecError> {
         debug_assert_eq!(T::flavor(), ConsensusFlavor::Plain);
         self.descriptors_agnostic::<RdDownloader>(pool, data, endpoint, now)
             .await
@@ -708,7 +757,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         data: &mut ConsensusBoundData<T>,
         endpoint: &DownloadAuthority,
         now: Timestamp,
-    ) -> Result<(), OperationError> {
+    ) -> Result<(), ExecError> {
         debug_assert_eq!(T::flavor(), ConsensusFlavor::Microdesc);
         self.descriptors_agnostic::<MdDownloader>(pool, data, endpoint, now)
             .await
@@ -722,16 +771,14 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         data: &mut ConsensusBoundData<T>,
         endpoint: &DownloadAuthority,
         now: Timestamp,
-    ) -> Result<(), OperationError> {
-        let (meta, futile) = match data {
-            ConsensusBoundData::Verified {
-                consensus, futile, ..
-            } => (consensus, futile),
-            _ => return Err(OperationError::Bug(internal!("data not verified"))),
+    ) -> Result<(), ExecError> {
+        let meta = match &data.consensus {
+            ActiveConsensus::Verified(meta) => meta,
+            _ => Err(ExecError::Bug(internal!("data not verified")))?,
         };
 
         // Obtain the missing descriptors.
-        let descriptors = db::read_tx(pool, |tx| D::query(tx, meta, futile, endpoint))??;
+        let descriptors = db::read_tx(pool, |tx| D::query(tx, meta, &data.futile, endpoint))??;
         if descriptors.is_empty() {
             // This is equivalent to sending off an empty request and failing
             // afterwards because no progress was made, but it saves us
@@ -740,9 +787,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
             // as not found or refused, in which case we must try the next
             // authority as it may have the not found descriptors.
             debug!("not downloading any descriptors");
-            Err(OperationError::AuthorityRequest(
-                AuthorityRequestError::NoRequestedDocumentsReturned,
-            ))?;
+            Err(ExecError::NoRequestedDocumentsReturned)?;
         }
 
         debug!("downloading the following descriptors: {descriptors:?}");
@@ -773,38 +818,14 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         // filter and split the large HashMap into multiple ones.  It should be
         // secure because the inner closure has the return error type of
         // DatabaseError, meaning only these fatal errors can return early.
-        db::rw_tx(pool, |tx| D::insert(self, tx, futile, downloads, endpoint))??;
+        db::rw_tx(pool, |tx| {
+            D::insert(self, tx, &mut data.futile, downloads, endpoint)
+        })??;
 
         // If no progress, return with an error.  We can do so here because
         // we have finally marked descriptors as futile.
         if progress.is_none() {
-            Err(OperationError::AuthorityRequest(
-                AuthorityRequestError::NoRequestedDocumentsReturned,
-            ))?;
-        }
-
-        Ok(())
-    }
-
-    /// Hibernates for the remaining ttl of the consensus.
-    async fn hibernate(
-        &self,
-        data: &mut ConsensusBoundData<T>,
-        now: Timestamp,
-    ) -> Result<(), OperationError> {
-        match data {
-            ConsensusBoundData::None => {
-                return Err(internal!("hibernating without a consensus?").into());
-            }
-            // TODO DIRMIRROR: Should the Unverified case be an error or a
-            // success? In other words: Should we exclude the current authority
-            // from the set of the next authorities to try?
-            ConsensusBoundData::Verified { ttl, .. }
-            | ConsensusBoundData::Unverified { ttl, .. } => {
-                let timeout = *ttl - now;
-                debug!("hibernating for {}s", timeout.as_secs());
-                tokio::time::sleep(timeout).await;
-            }
+            Err(ExecError::NoRequestedDocumentsReturned)?;
         }
 
         Ok(())
@@ -833,16 +854,16 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         &self,
         endpoint: &DownloadAuthority,
         requ: R,
-    ) -> Result<(String, Vec<(Result<D, ParseError>, usize, usize)>), AuthorityRequestError> {
+    ) -> Result<(String, Vec<(Result<D, ParseError>, usize, usize)>), ExecError> {
         // The check is required to not let Tokio panic.
         if endpoint.is_empty() {
-            return Err(AuthorityRequestError::Bug(internal!("empty endpoint?")));
+            Err(ExecError::Bug(internal!("empty endpoint?")))?;
         }
 
         // Open the TCP connection.
         let mut stream = TcpStream::connect(endpoint)
             .await
-            .map_err(AuthorityRequestError::TcpConnect)?
+            .map_err(ExecError::TcpConnect)?
             .compat();
 
         // Perform the request and map the result nicely.
@@ -883,14 +904,12 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
 
                 // All other errors imply an underlying error with the
                 // respective endpoint, suggesting a switch.
-                _ => Err(outer.clone().into()),
+                _ => Err(ExecError::Request(Box::new(outer.clone()))),
             },
 
             // Should not happen because the other DirClientErrors are either
             // Bug or related to CircMgr, which we do not use.
-            Err(e) => Err(AuthorityRequestError::Bug(internal!(
-                "unhandled dirclient error: {e}"
-            ))),
+            Err(e) => Err(ExecError::Bug(internal!("unhandled dirclient error: {e}"))),
         }?;
 
         // Parse the response.
@@ -912,6 +931,14 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
             &[front] | &[front, ..] => front,
             &[] => return Ok(None),
         };
+
+        // We must not load a consensus if we are never going to serve it,
+        // because that would get us stuck in a LoadConsensus -> Finished ->
+        // LoadConsensus loop up until the consensus is not valid anymore.
+        if now > meta.serve_until {
+            return Ok(None);
+        }
+
         let raw = meta.data(tx)?;
 
         let unverified = match parse2::parse_netdoc::<T>(&ParseInput::new(&raw, "<database>")) {
@@ -1488,10 +1515,10 @@ mod test {
     #[tokio::test]
     async fn state_load_consensus() {
         let pool = testdata2::test_db();
-        let mut data = ConsensusBoundData::<Plain>::None;
+        let time: Timestamp = testdata2::valid_system_time().into();
+        let mut data = ConsensusBoundData::<Plain>::new(time);
         let engine = static_engine();
 
-        let time: Timestamp = testdata2::valid_system_time().into();
         let fresh_until: Timestamp = testdata2::current_consensus_ns()
             .0
             .preamble
@@ -1499,15 +1526,14 @@ mod test {
             .fresh_until
             .0
             .into();
-        let valid_until: Timestamp = testdata2::current_consensus_ns()
+        let valid_after: Timestamp = testdata2::current_consensus_ns()
             .0
             .preamble
             .lifetime
-            .valid_until
+            .valid_after
             .0
             .into();
-        // This is the middle of valid_until and fresh_until.
-        let fresh_until_half = fresh_until + ((valid_until - fresh_until) / 2);
+        let fresh_until_half = fresh_until + (fresh_until - valid_after) / 2;
 
         // Remove a single router descriptor from our storage to see whether it
         // appears in the download queue as expected.
@@ -1521,13 +1547,11 @@ mod test {
             )
             .unwrap();
 
-        engine
-            .load_consensus(&pool, &mut data, time, &mut testing_rng())
-            .unwrap();
+        engine.load_consensus(&pool, &mut data, time).unwrap();
 
         // El-cheapo assert_eq due to lack of PartialEq for tor-netdoc poc.
-        match data {
-            ConsensusBoundData::Verified { consensus, ttl, .. } => {
+        match data.consensus {
+            ActiveConsensus::Verified(consensus) => {
                 // If everything worked properly, then the queue should only
                 // contain the relay we removed, because that is missing now.
                 db::read_tx(&pool, |tx| {
@@ -1549,8 +1573,9 @@ mod test {
                     );
                 })
                 .unwrap();
-                assert!(ttl >= fresh_until);
-                assert!(ttl <= fresh_until_half);
+                assert!(consensus.serve_until >= fresh_until);
+                assert!(consensus.serve_until <= fresh_until_half);
+                assert_eq!(consensus.serve_until, data.ttl());
             }
             _ => panic!("data is not verified"),
         }
@@ -1564,9 +1589,9 @@ mod test {
     #[tokio::test]
     async fn state_fetch_consensus() {
         let pool = testdata2::test_db();
-        let mut data = ConsensusBoundData::<Plain>::None;
-        let engine = static_engine();
         let now = Timestamp::from(testdata2::invalid_system_time());
+        let mut data = ConsensusBoundData::<Plain>::new(now);
+        let engine = static_engine();
 
         let state = db::read_tx(&pool, |tx| engine.determine_state(tx, &data, now))
             .unwrap()
@@ -1588,14 +1613,11 @@ mod test {
             stream.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        engine
-            .fetch_consensus(&mut data, &[saddr], now)
-            .await
-            .unwrap();
-        match data {
-            ConsensusBoundData::Unverified { raw, ttl, .. } => {
+        engine.fetch_consensus(&mut data, &[saddr]).await.unwrap();
+        match &data.consensus {
+            ActiveConsensus::Unverified(_consensus, raw) => {
                 assert_eq!(raw, testdata2::current_consensus_ns().2);
-                assert_eq!(ttl, now + UNVERIFIED_TTL);
+                assert_eq!(data.ttl(), now + UNVERIFIED_TTL);
             }
             _ => panic!("data is not unverified"),
         }
@@ -1608,15 +1630,12 @@ mod test {
     #[tokio::test]
     async fn state_auth_certs() {
         let pool = testdata2::test_db();
-        let mut data = ConsensusBoundData::<Plain>::Unverified {
-            consensus: parse2::parse_netdoc(&ParseInput::new(
-                testdata2::current_consensus_ns().2,
-                "",
-            ))
-            .unwrap(),
-            raw: testdata2::current_consensus_ns().2.to_owned(),
-            ttl: Timestamp::from(testdata2::valid_system_time()) + UNVERIFIED_TTL,
-        };
+        let mut data = ConsensusBoundData::new(testdata2::valid_system_time().into());
+        data.consensus = ActiveConsensus::<Plain>::Unverified(
+            parse2::parse_netdoc(&ParseInput::new(testdata2::current_consensus_ns().2, ""))
+                .unwrap(),
+            testdata2::current_consensus_ns().2.to_owned(),
+        );
         let mut engine = static_engine();
 
         // We want to download authority certificates; for this, remove
@@ -1708,7 +1727,7 @@ mod test {
         })
         .unwrap()
         .unwrap();
-        assert_eq!(state, State::Hibernate);
+        assert_eq!(state, State::End);
     }
 
     /// Checks whether we can probably load and parse all certificates from
@@ -1751,11 +1770,11 @@ mod test {
                 .unwrap();
         let engine = static_engine();
         let now = Timestamp::from(testdata2::valid_system_time());
-        let mut data = ConsensusBoundData::<Plain>::Unverified {
-            consensus: unverified.clone(),
-            raw: testdata2::current_consensus_ns().2.to_string(),
-            ttl: now + UNVERIFIED_TTL,
-        };
+        let mut data = ConsensusBoundData::new(now);
+        data.consensus = ActiveConsensus::Unverified(
+            unverified.clone(),
+            testdata2::current_consensus_ns().2.to_string(),
+        );
 
         // Clean all consensus related tables.
         pool.get()
@@ -1774,18 +1793,18 @@ mod test {
             .unwrap()
             .unwrap();
         assert_eq!(state, State::StoreConsensus);
-        engine.store_consensus(&pool, &mut data, now).unwrap();
-        assert!(matches!(&data, ConsensusBoundData::None));
+        engine
+            .store_consensus(&pool, &mut data, now, &mut testing_rng())
+            .unwrap();
+        assert!(matches!(&data.consensus, ActiveConsensus::None));
 
         // Verify that it got inserted.
         let state = db::read_tx(&pool, |tx| engine.determine_state(tx, &data, now))
             .unwrap()
             .unwrap();
         assert_eq!(state, State::LoadConsensus);
-        engine
-            .load_consensus(&pool, &mut data, now, &mut testing_rng())
-            .unwrap();
-        assert!(matches!(data, ConsensusBoundData::Verified { .. }));
+        engine.load_consensus(&pool, &mut data, now).unwrap();
+        assert!(matches!(data.consensus, ActiveConsensus::Verified(..)));
     }
 
     /// Agnostic test for the descriptor state.
@@ -1799,8 +1818,7 @@ mod test {
         let pool = testdata2::test_db();
         let engine = static_engine::<T>();
         let now = Timestamp::from(testdata2::valid_system_time());
-        let mut data = ConsensusBoundData::None;
-        let rng = &mut testing_rng();
+        let mut data = ConsensusBoundData::new(now);
 
         // Server task that can at most handle two requests.
         //
@@ -1849,7 +1867,7 @@ mod test {
         db::rw_tx(&pool, |tx| tx.execute(sql!("DELETE FROM descriptor"), ()))
             .unwrap()
             .unwrap();
-        engine.load_consensus(&pool, &mut data, now, rng).unwrap();
+        engine.load_consensus(&pool, &mut data, now).unwrap();
         let state = db::read_tx(&pool, |tx| engine.determine_state(tx, &data, now))
             .unwrap()
             .unwrap();
@@ -1863,14 +1881,11 @@ mod test {
 
         // Afterwards, the queue for missing descriptors should be empty
         // as well as futile.
-        let (meta, futile) = match &data {
-            ConsensusBoundData::Verified {
-                consensus: meta,
-                futile,
-                ..
-            } => (*meta, futile.clone()),
+        let meta = match &data.consensus {
+            ActiveConsensus::Verified(meta) => *meta,
             _ => panic!(),
         };
+        let futile = data.futile.clone();
         let missing = db::read_tx(&pool, |tx| D::query(tx, &meta, &futile, &[endpoint]))
             .unwrap()
             .unwrap();
@@ -1891,10 +1906,7 @@ mod test {
         let res = engine.descriptors(&pool, &mut data, &[endpoint], now).await;
         assert!(matches!(
             res,
-            Ok(())
-                | Err(OperationError::AuthorityRequest(
-                    AuthorityRequestError::NoRequestedDocumentsReturned
-                ))
+            Ok(()) | Err(ExecError::NoRequestedDocumentsReturned)
         ));
 
         // Now, the missing descriptors should equal the ones that were not
@@ -1902,10 +1914,7 @@ mod test {
         let missing = db::read_tx(&pool, |tx| D::query(tx, &meta, &futile, &[endpoint]))
             .unwrap()
             .unwrap();
-        let futile = match &data {
-            ConsensusBoundData::Verified { futile, .. } => futile,
-            _ => panic!(),
-        };
+        let futile = &data.futile;
         assert!(!missing.is_empty());
         assert_eq!(
             missing,
