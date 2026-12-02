@@ -126,7 +126,7 @@ impl<AC> Aggregate<AC> for netstatus::VoteAuthoritySection {
                 )?;
                 Ok::<_, Bug>((Some(cae), lkey))
             })
-            .process_results(|i| i.filter_collect_unzip())?;
+            .process_results(|i| i.flatten_unzip())?;
 
         Ok(ConsensusAuthoritySection {
             superseded_keys,
