@@ -131,6 +131,9 @@ CREATE TABLE router_id_tuple_seen (
     kp_relay_id_ed              Ed25519Public  INDEX     } UNIQUE
     kp_relay_id_rsa_sha1        Fingerprint    INDEX     }
     last_seen                   Timestamp
+    -- `last_seen` is the largest `published` of any routerdesc that
+    -- we have seen that linked these id keys (was validly signed by both).
+    --
     -- Expires based only on `last_seen`
 )
 
