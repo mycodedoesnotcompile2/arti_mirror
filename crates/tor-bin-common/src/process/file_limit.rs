@@ -14,7 +14,7 @@ use rlimit::Resource;
 ///
 /// Returns the new or existing limit.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub fn raise_max(limit: u64) -> Result<u64, Error> {
+pub fn raise_max(limit: u64) -> Result<RaiseAction, Error> {
     // There's a TOCTOU race here, but there's not much we can do about it.
     let (soft_lim, hard_lim) = get_max()?;
 
@@ -22,11 +22,20 @@ pub fn raise_max(limit: u64) -> Result<u64, Error> {
 
     if limit <= soft_lim {
         // Nothing to do.
-        return Ok(soft_lim);
+        return Ok(RaiseAction::NoOp(soft_lim));
     }
 
     set_max(limit)?;
-    Ok(limit)
+    Ok(RaiseAction::Changed(limit))
+}
+
+/// The action that was taken when attempting to raise the open file limit.
+#[allow(clippy::exhaustive_enums)]
+pub enum RaiseAction {
+    /// The limit was changed to the inner value.
+    Changed(u64),
+    /// The limit was not changed. This contains the existing value.
+    NoOp(u64),
 }
 
 /// Attempt to get the open file limits.

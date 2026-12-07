@@ -15,13 +15,14 @@ use crate::ArtiConfig;
 #[cfg_attr(feature = "experimental-api", visibility::make(pub))]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn use_max_file_limit(config: &ArtiConfig) {
-    use tor_bin_common::process::file_limit::Error;
+    use tor_bin_common::process::file_limit::{Error, RaiseAction};
 
     // TODO: This "raise max file limit" behaviour doesn't match the description of
     // `system.max_files`.
     // https://gitlab.torproject.org/tpo/core/arti/-/work_items/2930
     match tor_bin_common::process::file_limit::raise_max(config.system.max_files) {
-        Ok(n) => tracing::debug!("Increased process file limit to {n}"),
+        Ok(RaiseAction::Changed(n)) => tracing::debug!("Increased process file limit to {n}"),
+        Ok(RaiseAction::NoOp(n)) => tracing::debug!("Process file limit of {n} was already large enough"),
         // We don't show a louder message for unsupported platforms because
         // `config.system.max_files` has a default value even on unsupported platforms.
         Err(Error::NotSupported) => tracing::debug!("Changing the file limit is not supported on this platform"),

@@ -187,7 +187,10 @@ fn start_relay(_args: cli::RunArgs, global_args: cli::GlobalArgs) -> anyhow::Res
     // and we expect that users would be better off using standard operating system
     // utilities (ulimit, prlimit, systemd's `LimitNOFILE`, etc) for configuring this.
     match file_limit::raise_max(u64::MAX) {
-        Ok(n) => debug!("Increased process file limit to {n}"),
+        Ok(file_limit::RaiseAction::Changed(n)) => debug!("Increased process file limit to {n}"),
+        Ok(file_limit::RaiseAction::NoOp(n)) => {
+            debug!("Process file limit of {n} was already large enough");
+        }
         Err(file_limit::Error::NotSupported) => {
             debug!("Changing the file limit is not supported on this platform");
         }
