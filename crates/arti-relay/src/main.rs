@@ -186,12 +186,12 @@ fn start_relay(_args: cli::RunArgs, global_args: cli::GlobalArgs) -> anyhow::Res
     // since it's not available on all platforms,
     // and we expect that users would be better off using standard operating system
     // utilities (ulimit, prlimit, systemd's `LimitNOFILE`, etc) for configuring this.
-    //
-    // TODO: This logs "Increased process file limit" even on unsupported platforms.
-    // https://gitlab.torproject.org/tpo/core/arti/-/work_items/2929
     match file_limit::raise_max(u64::MAX) {
         Ok(n) => debug!("Increased process file limit to {n}"),
-        Err(e) => warn_report!(e, "Error while increasing file limit"),
+        Err(file_limit::Error::NotSupported) => {
+            debug!("Changing the file limit is not supported on this platform");
+        }
+        Err(file_limit::Error::Failed(e)) => warn_report!(e, "Error while setting the file limit"),
     }
 
     let mut cfg_sources = global_args
