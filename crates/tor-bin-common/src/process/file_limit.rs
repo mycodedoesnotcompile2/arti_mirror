@@ -7,26 +7,26 @@ use rlimit::Resource;
 
 /// Attempt to raise the open file limit.
 ///
-/// - If `limit` is above the hard maximum allowed for this process,
-///   `limit` is changed to this maximum.
-/// - If `limit` is lower or equal to the existing soft limit,
+/// - If `requested` is above the hard maximum allowed for this process,
+///   `requested` is changed to this maximum.
+/// - If `requested` is lower or equal to the existing soft limit,
 ///   then this is a no-op and the existing limit is returned.
 ///
 /// Returns the new or existing limit.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub fn raise_max(limit: u64) -> Result<RaiseAction, Error> {
+pub fn raise_max(requested: u64) -> Result<RaiseAction, Error> {
     // There's a TOCTOU race here, but there's not much we can do about it.
     let (soft_lim, hard_lim) = get_max()?;
 
-    let limit = limit.min(hard_lim);
+    let requested = requested.min(hard_lim);
 
-    if limit <= soft_lim {
+    if requested <= soft_lim {
         // Nothing to do.
         return Ok(RaiseAction::NoOp(soft_lim));
     }
 
-    set_max(limit)?;
-    Ok(RaiseAction::Changed(limit))
+    set_max(requested)?;
+    Ok(RaiseAction::Changed(requested))
 }
 
 /// The action that was taken when attempting to raise the open file limit.
