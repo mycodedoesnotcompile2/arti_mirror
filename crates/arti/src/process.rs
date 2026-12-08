@@ -15,17 +15,32 @@ use crate::ArtiConfig;
 #[cfg_attr(feature = "experimental-api", visibility::make(pub))]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn use_max_file_limit(config: &ArtiConfig) {
-    use tor_bin_common::process::file_limit::{Error, RaiseAction};
+    use tor_bin_common::process::file_limit::{get_max, raise_max, Error, RaiseAction};
 
     // TODO: This "raise max file limit" behaviour doesn't match the description of
     // `system.max_files`.
     // https://gitlab.torproject.org/tpo/core/arti/-/work_items/2930
-    match tor_bin_common::process::file_limit::raise_max(config.system.max_files) {
+    let result = (|| {
+        // Bound the max requested open file limit by the hard limit so that we'll try
+        // to raise it as much as we are allowed.
+        let (_soft_lim, hard_lim) = get_max()?;
+        let requested = config.system.max_files.min(hard_lim);
+        raise_max(requested)
+    })();
+
+    match result {
         Ok(RaiseAction::Changed(n)) => tracing::debug!("Increased process file limit to {n}"),
         Ok(RaiseAction::NoOp(n)) => tracing::debug!("Process file limit of {n} was already large enough"),
         // We don't show a louder message for unsupported platforms because
         // `config.system.max_files` has a default value even on unsupported platforms.
         Err(Error::NotSupported) => tracing::debug!("Changing the file limit is not supported on this platform"),
+        Err(Error::HardLimit) => {
+            // There is a race where another process could change our hard limit
+            // and cause us to have this error.
+            const MSG: &str = "Failed to increase the file limit since it exceeded the hard limit; \
+                               did an external process change our limit?";
+            tracing::warn!("{MSG}");
+        }
         Err(Error::Failed(e)) => tor_error::warn_report!(e, "Error while increasing file limit"),
     }
 }

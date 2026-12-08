@@ -186,13 +186,25 @@ fn start_relay(_args: cli::RunArgs, global_args: cli::GlobalArgs) -> anyhow::Res
     // since it's not available on all platforms,
     // and we expect that users would be better off using standard operating system
     // utilities (ulimit, prlimit, systemd's `LimitNOFILE`, etc) for configuring this.
-    match file_limit::raise_max(u64::MAX) {
+    let result = (|| {
+        let (_soft_lim, hard_lim) = file_limit::get_max()?;
+        file_limit::raise_max(hard_lim)
+    })();
+
+    match result {
         Ok(file_limit::RaiseAction::Changed(n)) => debug!("Increased process file limit to {n}"),
         Ok(file_limit::RaiseAction::NoOp(n)) => {
             debug!("Process file limit of {n} was already large enough");
         }
         Err(file_limit::Error::NotSupported) => {
             debug!("Changing the file limit is not supported on this platform");
+        }
+        Err(file_limit::Error::HardLimit) => {
+            // There is a race where another process could change our hard limit
+            // and cause us to have this error.
+            const MSG: &str = "Failed to increase the file limit since it exceeded the hard limit; \
+                               did an external process change our limit?";
+            tracing::warn!("{MSG}");
         }
         Err(file_limit::Error::Failed(e)) => warn_report!(e, "Error while setting the file limit"),
     }

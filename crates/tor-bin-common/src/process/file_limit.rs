@@ -7,17 +7,12 @@ use rlimit::Resource;
 
 /// Attempt to raise the open file limit.
 ///
-/// - If `requested` is above the hard maximum allowed for this process,
-///   `requested` is changed to this maximum.
-/// - If `requested` is lower or equal to the existing soft limit,
-///   then this is a no-op and the existing limit is returned.
-///
-/// Returns the new or existing limit.
+/// If `requested` is lower or equal to the existing soft limit,
+/// then this is a no-op and the existing limit is returned.
+/// Otherwise returns the new limit.
 pub fn raise_max(requested: u64) -> Result<RaiseAction, Error> {
     // There's a TOCTOU race here, but there's not much we can do about it.
-    let (soft_lim, hard_lim) = get_max()?;
-
-    let requested = requested.min(hard_lim);
+    let (soft_lim, _hard_lim) = get_max()?;
 
     if requested <= soft_lim {
         // Nothing to do.
@@ -85,6 +80,10 @@ pub fn set_max(num: u64) -> Result<(), Error> {
         // If `NOFILE` isn't valid on this platform, we'd expect this to fail.
         let (_, hard_lim) = get_max()?;
 
+        if num > hard_lim {
+            return Err(Error::HardLimit);
+        }
+
         // There's a TOCTOU race here, but there's not much we can do about it.
         Resource::NOFILE.set(num, hard_lim).map_err(Error::Failed)
     }
@@ -97,6 +96,8 @@ pub fn set_max(num: u64) -> Result<(), Error> {
 pub enum Error {
     /// The operation is not supported on this platform.
     NotSupported,
+    /// The requested limit would exceed the hard limit.
+    HardLimit,
     /// The operation failed.
     Failed(std::io::Error),
 }
