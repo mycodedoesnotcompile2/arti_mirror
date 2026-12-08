@@ -20,7 +20,7 @@ use std::collections::hash_map;
 use std::num::NonZeroU16;
 use std::pin::Pin;
 use std::task::{Poll, Waker};
-use tor_error::{bad_api_usage, internal};
+use tor_error::bad_api_usage;
 use web_time_compat::Instant;
 
 use rand::RngExt;
@@ -438,6 +438,9 @@ impl StreamMap {
     /// Handle a termination of the stream with `id` from this side of
     /// the circuit. Return true if the stream was open and an END
     /// ought to be sent.
+    ///
+    /// A stream that is not in the map has already been ended by the other
+    /// side so no END is sent.
     pub(super) fn terminate(
         &mut self,
         id: StreamId,
@@ -479,11 +482,11 @@ impl StreamMap {
         }
 
         // Progress the stream's state machine accordingly
-        match self
-            .closed_streams
-            .remove(&id)
-            .ok_or_else(|| Error::from(internal!("Somehow we terminated a nonexistent stream?")))?
-        {
+        let Some(mut ent) = self.closed_streams.remove(&id) else {
+            // The other side already ended this stream.
+            return Ok(ShouldSendEnd::DontSend);
+        };
+        match ent {
             ClosedStreamEnt::EndReceived => Ok(ShouldSendEnd::DontSend),
             ClosedStreamEnt::EndSent(EndSentStreamEnt {
                 ref mut explicitly_dropped,
@@ -655,7 +658,10 @@ mod test {
         // Test terminate
         use TerminateReason as TR;
         let expiry = Instant::get(); // dummy value, unused outside of the reactor
-        assert!(map.terminate(nonesuch_id, TR::ExplicitEnd, expiry).is_err());
+        assert_eq!(
+            map.terminate(nonesuch_id, TR::ExplicitEnd, expiry).unwrap(),
+            ShouldSendEnd::DontSend
+        );
         assert_eq!(map.n_open_streams(), 127);
         assert_eq!(
             map.terminate(ids[2], TR::ExplicitEnd, expiry).unwrap(),
