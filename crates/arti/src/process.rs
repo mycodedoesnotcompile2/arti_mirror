@@ -30,7 +30,7 @@ pub(crate) fn use_max_file_limit(config: &ArtiConfig) {
 
     match result {
         Ok(RaiseAction::Changed(n)) => tracing::debug!("Increased process file limit to {n}"),
-        Ok(RaiseAction::NoOp(n)) => tracing::debug!("Process file limit of {n} was already large enough"),
+        Ok(RaiseAction::AlreadyEnough(n)) => tracing::debug!("Process file limit of {n} was already large enough"),
         // We don't show a louder message for unsupported platforms because
         // `config.system.max_files` has a default value even on unsupported platforms.
         Err(Error::NotSupported) => tracing::debug!("Changing the file limit is not supported on this platform"),

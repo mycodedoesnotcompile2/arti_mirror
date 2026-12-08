@@ -16,7 +16,7 @@ pub fn raise_max(requested: u64) -> Result<RaiseAction, Error> {
 
     if requested <= soft_lim {
         // Nothing to do.
-        return Ok(RaiseAction::NoOp(soft_lim));
+        return Ok(RaiseAction::AlreadyEnough(soft_lim));
     }
 
     set_max(requested)?;
@@ -28,8 +28,9 @@ pub fn raise_max(requested: u64) -> Result<RaiseAction, Error> {
 pub enum RaiseAction {
     /// The limit was changed to the inner value.
     Changed(u64),
-    /// The limit was not changed. This contains the existing value.
-    NoOp(u64),
+    /// The limit was not changed because it was already as high as requested.
+    /// This contains the existing value.
+    AlreadyEnough(u64),
 }
 
 /// Attempt to get the open file limits.

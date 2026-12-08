@@ -193,7 +193,7 @@ fn start_relay(_args: cli::RunArgs, global_args: cli::GlobalArgs) -> anyhow::Res
 
     match result {
         Ok(file_limit::RaiseAction::Changed(n)) => debug!("Increased process file limit to {n}"),
-        Ok(file_limit::RaiseAction::NoOp(n)) => {
+        Ok(file_limit::RaiseAction::AlreadyEnough(n)) => {
             debug!("Process file limit of {n} was already large enough");
         }
         Err(file_limit::Error::NotSupported) => {
