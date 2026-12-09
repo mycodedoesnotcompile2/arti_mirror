@@ -1143,6 +1143,13 @@ impl<T: FlavoredConsensusUnverified> DescriptorDownloader<T> for RdDownloader {
         now: Timestamp,
     ) -> DescriptorDownloads<Self::DocDigest, Self::Descriptor> {
         for (unverified, start, end) in docs {
+            // Defensive internal checks.
+            let Some(raw) = raw.get(start..end) else {
+                warn!("parse2 returned invalid string slice: {start}..{end}");
+                continue;
+            };
+            let raw = raw.to_string();
+
             let Ok(unverified) = unverified else {
                 // TODO DIRMIRROR: Handle parser failures as potentially futile.
                 //
@@ -1165,12 +1172,6 @@ impl<T: FlavoredConsensusUnverified> DescriptorDownloader<T> for RdDownloader {
                 continue;
             };
 
-            // Defensive internal checks.
-            let Some(raw) = raw.get(start..end) else {
-                warn!("parse2 returned invalid string slice: {start}..{end}");
-                continue;
-            };
-            let raw = raw.to_string();
             let Some(sha1) = unverified.sigs.hashes.sha1 else {
                 warn!("accumulator contains no SHA-1?");
                 continue;
