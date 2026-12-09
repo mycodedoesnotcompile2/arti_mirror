@@ -104,6 +104,8 @@ enum ExecSuccess {
         /// descriptors.
         // TODO DIRMIRROR: Is the use of a Timestamp, opposed to an Instant,
         // sensible as the return type?
+        // TODO DIRMIRROR: Perhaps it is better to remove the Option<> now that
+        // our code no longer really requires it?
         restart_time: Option<Timestamp>,
     },
 }
@@ -409,7 +411,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
             // a consensus through State::FetchConsensus.  It is not fully
             // validated yet and we may not even be able due to missing
             // authority certificates.
-            ActiveConsensus::Unverified { consensus, ttl, .. } if now < *ttl => {
+            ActiveConsensus::Unverified { consensus, .. } => {
                 let certs_already = self.certs_already(tx, now)?;
                 match consensus.can_verify(self.authorities.v3idents(), &certs_already) {
                     // We can verify and insert the consensus.
@@ -424,9 +426,6 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
                     Err(ConsensusVerifiabilityError::MissingAuthCerts { .. }) => State::AuthCerts,
                 }
             }
-
-            // The TTL is over without us having verified a consensus, end now.
-            ActiveConsensus::Unverified { .. } => State::End,
 
             // ActiveConsensus::Verified means that we have successfully
             // loaded a recent valid consensus from the database using
@@ -458,10 +457,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
                     consensus.missing_micros(tx, data.futile.micros.refused(), Some(1))?,
                 );
 
-                if consensus.serve_until <= now {
-                    // The ttl has been surpassed, we are done.
-                    State::End
-                } else if missing_routers.is_empty() && missing_micros.is_empty() {
+                if missing_routers.is_empty() && missing_micros.is_empty() {
                     // All queues are empty, meaning we are done.
                     State::End
                 } else {
@@ -487,6 +483,13 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         now: Timestamp,
         rng: &mut R,
     ) -> Result<ExecSuccess, ExecError> {
+        // If the TTL has been surpassed, we signal a finish immediately and
+        // instruct the caller to start again asap while re-initializing the
+        // ConsensusBoundData.
+        if now >= data.ttl() {
+            return Ok(ExecSuccess::Finished { restart_time: None });
+        }
+
         // TODO DIRMIRROR: Right now, we pass around the pool object which is
         // not very nice.  Instead, we should match based on the following
         // criteria: Needs write transaction, needs read transaction, needs
@@ -504,23 +507,8 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
             State::AuthCerts => self.auth_certs(pool, data, endpoint, now).await,
             State::StoreConsensus => self.store_consensus(pool, data, now, rng),
             State::Descriptors => self.descriptors(pool, data, endpoint, now).await,
-
-            // TODO 2881: Right now, determine_state() transitions to State::End
-            // if the ttl has been surpassed or if we are complete.  Change this
-            // so that the ttl check happens outside of it.
             State::End => {
-                let restart_time = match &data.consensus {
-                    ActiveConsensus::Unverified { ttl, .. }
-                    | ActiveConsensus::Verified {
-                        consensus:
-                            ConsensusMeta {
-                                serve_until: ttl, ..
-                            },
-                        ..
-                    } if *ttl > now => Some(*ttl),
-                    _ => None,
-                };
-                return Ok(ExecSuccess::Finished { restart_time });
+                return Ok(ExecSuccess::Finished { restart_time: Some(data.ttl()) });
             }
         };
 
