@@ -141,15 +141,15 @@ semipublic_use! {
     use logging::{LoggingConfig, LoggingConfigBuilder};
 }
 
-use arti_client::TorClient;
 use arti_client::config::default_config_files;
+use arti_client::{TorClient, TorClientConfig};
 use safelog::with_safe_logging_suppressed;
-use tor_config::ConfigurationSources;
 use tor_config::mistrust::BuilderExt as _;
+use tor_config::{ConfigurationSources, ConfigurationTree};
 use tor_rtcompat::ToplevelRuntime;
 
 use anyhow::{Context, Error, Result};
-use clap::{Arg, ArgAction, Command, value_parser};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 #[allow(unused_imports)]
 use tracing::{error, info, instrument, warn};
 
@@ -159,7 +159,7 @@ use tracing::{error, info, instrument, warn};
     feature = "onion-service-cli-extra",
 ))]
 use clap::Subcommand as _;
-
+use fs_mistrust::Mistrust;
 #[cfg(feature = "experimental-api")]
 #[cfg_attr(docsrs, doc(cfg(feature = "experimental-api")))]
 pub use subcommands::proxy::run_proxy;
@@ -224,21 +224,22 @@ fn list_enabled_features() -> &'static [&'static str] {
     ]
 }
 
-/// Inner function, to handle a set of CLI arguments and return a single
-/// `Result<()>` for convenient handling.
-///
-/// # ⚠️ Warning! ⚠️
-///
-/// If your program needs to call this function, you are setting yourself up for
-/// some serious maintenance headaches.  See discussion on [`main`] and please
-/// reach out to help us build you a better API.
-///
-/// # Panics
-///
-/// Currently, might panic if wrong arguments are specified.
-#[cfg_attr(feature = "experimental-api", visibility::make(pub))]
-#[instrument(skip_all, level = "trace")]
-fn main_main<I, T>(cli_args: I) -> Result<()>
+/// Inner function, to gather a set of CLI arguments and return a single
+/// `Result<>` with all components necessary for configuring the command to be executed.
+fn gather_config_elements<I, T>(
+    cli_args: I,
+) -> Result<
+    (
+        impl ToplevelRuntime,
+        ArgMatches,
+        ConfigurationSources,
+        ConfigurationTree,
+        ArtiConfig,
+        TorClientConfig,
+        Mistrust,
+    ),
+    Error,
+>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -274,74 +275,74 @@ where
     );
 
     let clap_app = Command::new("Arti")
-            // HACK(eta): clap generates "arti [OPTIONS] <SUBCOMMAND>" for this usage string by
-            //            default, but then fails to parse options properly if you do put them
-            //            before the subcommand.
-            //            We just declare all options as `global` and then require them to be
-            //            put after the subcommand, hence this new usage string.
-            .override_usage("arti <SUBCOMMAND> [OPTIONS]")
-            .arg(
-                Arg::new("config-files")
-                    .short('c')
-                    .long("config")
-                    .action(ArgAction::Set)
-                    .value_name("FILE")
-                    .value_parser(value_parser!(OsString))
-                    .action(ArgAction::Append)
-                    // NOTE: don't forget the `global` flag on all arguments declared at this level!
-                    .global(true)
-                    .help(config_file_help),
-            )
-            .arg(
-                Arg::new("option")
-                    .short('o')
-                    .action(ArgAction::Set)
-                    .value_name("KEY=VALUE")
-                    .action(ArgAction::Append)
-                    .global(true)
-                    .help("Override config file parameters, using TOML-like syntax."),
-            )
-            .arg(
-                Arg::new("loglevel")
-                    .short('l')
-                    .long("log-level")
-                    .global(true)
-                    .action(ArgAction::Set)
-                    .value_name("LEVEL")
-                    .help("Override the log level (usually one of 'trace', 'debug', 'info', 'warn', 'error')."),
-            )
-            .arg(
-                Arg::new("disable-fs-permission-checks")
-                    .long("disable-fs-permission-checks")
-                    .global(true)
-                    .action(ArgAction::SetTrue)
-                    .help("Don't check permissions on the files we use."),
-            )
-            .subcommand(
-                Command::new("proxy")
-                    .about(
-                        "Run Arti in proxy mode, proxying connections through the Tor network.",
-                    )
-                    .arg(
-                        // TODO: Allow a proxy-port alias for this too, once http-connect is stable.
-                        Arg::new("socks-port")
-                            .short('p')
-                            .action(ArgAction::Set)
-                            .value_name("PORT")
-                            .value_parser(clap::value_parser!(u16))
-                            .help(r#"Localhost port to listen on for SOCKS connections (0 means "disabled"; overrides addresses in the config if specified)."#)
-                    )
-                    .arg(
-                        Arg::new("dns-port")
-                            .short('d')
-                            .action(ArgAction::Set)
-                            .value_name("PORT")
-                            .value_parser(clap::value_parser!(u16))
-                            .help(r#"Localhost port to listen on for DNS requests (0 means "disabled"; overrides addresses in the config if specified)."#)
-                    )
-            )
-            .subcommand_required(true)
-            .arg_required_else_help(true);
+        // HACK(eta): clap generates "arti [OPTIONS] <SUBCOMMAND>" for this usage string by
+        //            default, but then fails to parse options properly if you do put them
+        //            before the subcommand.
+        //            We just declare all options as `global` and then require them to be
+        //            put after the subcommand, hence this new usage string.
+        .override_usage("arti <SUBCOMMAND> [OPTIONS]")
+        .arg(
+            Arg::new("config-files")
+                .short('c')
+                .long("config")
+                .action(ArgAction::Set)
+                .value_name("FILE")
+                .value_parser(value_parser!(OsString))
+                .action(ArgAction::Append)
+                // NOTE: don't forget the `global` flag on all arguments declared at this level!
+                .global(true)
+                .help(config_file_help),
+        )
+        .arg(
+            Arg::new("option")
+                .short('o')
+                .action(ArgAction::Set)
+                .value_name("KEY=VALUE")
+                .action(ArgAction::Append)
+                .global(true)
+                .help("Override config file parameters, using TOML-like syntax."),
+        )
+        .arg(
+            Arg::new("loglevel")
+                .short('l')
+                .long("log-level")
+                .global(true)
+                .action(ArgAction::Set)
+                .value_name("LEVEL")
+                .help("Override the log level (usually one of 'trace', 'debug', 'info', 'warn', 'error')."),
+        )
+        .arg(
+            Arg::new("disable-fs-permission-checks")
+                .long("disable-fs-permission-checks")
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help("Don't check permissions on the files we use."),
+        )
+        .subcommand(
+            Command::new("proxy")
+                .about(
+                    "Run Arti in proxy mode, proxying connections through the Tor network.",
+                )
+                .arg(
+                    // TODO: Allow a proxy-port alias for this too, once http-connect is stable.
+                    Arg::new("socks-port")
+                        .short('p')
+                        .action(ArgAction::Set)
+                        .value_name("PORT")
+                        .value_parser(clap::value_parser!(u16))
+                        .help(r#"Localhost port to listen on for SOCKS connections (0 means "disabled"; overrides addresses in the config if specified)."#)
+                )
+                .arg(
+                    Arg::new("dns-port")
+                        .short('d')
+                        .action(ArgAction::Set)
+                        .value_name("PORT")
+                        .value_parser(clap::value_parser!(u16))
+                        .help(r#"Localhost port to listen on for DNS requests (0 means "disabled"; overrides addresses in the config if specified)."#)
+                )
+        )
+        .subcommand_required(true)
+        .arg_required_else_help(true);
 
     // When adding a subcommand, it may be necessary to add an entry in
     // `maint/check-cli-help`, to the function `help_arg`.
@@ -444,6 +445,38 @@ where
     // variable names identically.
     let (matches, cfg_sources, loaded_cfg_tree, config, client_config, log_mistrust) =
         pre_config_logging_ret;
+    Ok((
+        runtime,
+        matches,
+        cfg_sources,
+        loaded_cfg_tree,
+        config,
+        client_config,
+        log_mistrust,
+    ))
+}
+
+/// Inner function, to handle a set of CLI arguments and return a single
+/// `Result<()>` for convenient handling.
+///
+/// # ⚠️ Warning! ⚠️
+///
+/// If your program needs to call this function, you are setting yourself up for
+/// some serious maintenance headaches.  See discussion on [`main`] and please
+/// reach out to help us build you a better API.
+///
+/// # Panics
+///
+/// Currently, might panic if wrong arguments are specified.
+#[cfg_attr(feature = "experimental-api", visibility::make(pub))]
+#[instrument(skip_all, level = "trace")]
+fn main_main<I, T>(cli_args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let (runtime, matches, cfg_sources, loaded_cfg_tree, config, client_config, log_mistrust) =
+        gather_config_elements(cli_args)?;
 
     let _log_guards = logging::setup_logging(
         config.logging(),
