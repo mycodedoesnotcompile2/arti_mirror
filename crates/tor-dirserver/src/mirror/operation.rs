@@ -98,15 +98,9 @@ enum ExecSuccess {
     /// optionally wait until `restart_time` in the case that it is [`Some`].
     Finished {
         /// The point in time at which we should start again.
-        ///
-        /// Might be [`None`] if our time limit for serving the current
-        /// consensus was reached prior to us being able to fully download all
-        /// descriptors.
         // TODO DIRMIRROR: Is the use of a Timestamp, opposed to an Instant,
         // sensible as the return type?
-        // TODO DIRMIRROR: Perhaps it is better to remove the Option<> now that
-        // our code no longer really requires it?
-        restart_time: Option<Timestamp>,
+        restart_time: Timestamp,
     },
 }
 
@@ -480,7 +474,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
         // instruct the caller to start again asap while re-initializing the
         // ConsensusBoundData.
         if now >= data.ttl() {
-            return Ok(ExecSuccess::Finished { restart_time: None });
+            return Ok(ExecSuccess::Finished { restart_time: data.ttl() });
         }
 
         // TODO DIRMIRROR: Right now, we pass around the pool object which is
@@ -501,7 +495,7 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
             State::StoreConsensus => self.store_consensus(pool, data, now, rng),
             State::Descriptors => self.descriptors(pool, data, endpoint, now).await,
             State::End => {
-                return Ok(ExecSuccess::Finished { restart_time: Some(data.ttl()) });
+                return Ok(ExecSuccess::Finished { restart_time: data.ttl() });
             }
         };
 
