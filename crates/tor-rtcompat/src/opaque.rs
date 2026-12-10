@@ -4,10 +4,9 @@
 use derive_deftly::define_derive_deftly;
 
 define_derive_deftly! {
-/// Implement delegating implementations of the runtime traits for a type $t
-/// whose member $r implements Runtime.  Used to hide the details of the
-/// implementation of $t.
-// XXXX ^ indent
+    /// Implement delegating implementations of the runtime traits for a type $t
+    /// whose member $r implements Runtime.  Used to hide the details of the
+    /// implementation of $t.
     OpaqueRuntime for struct, expect items, beta_deftly:
 
     ${define MTY $( $loop_exactly_1 $ftype )}
