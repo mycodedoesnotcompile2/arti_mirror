@@ -230,19 +230,8 @@ fn start_relay(
 ) -> anyhow::Result<()> {
     // TODO: Warn (or exit?) if running as root; see 'arti::process::running_as_root()'.
 
-    // Raise the open file limit to the maximum allowed.
-    //
-    // We don't make this limit configurable within arti-relay
-    // since it's not available on all platforms,
-    // and we expect that users would be better off using standard operating system
-    // utilities (ulimit, prlimit, systemd's `LimitNOFILE`, etc) for configuring this.
-    //
-    // TODO: This logs "Increased process file limit" even on unsupported platforms.
-    // https://gitlab.torproject.org/tpo/core/arti/-/work_items/2929
-    match file_limit::raise_max(u64::MAX) {
-        Ok(n) => debug!("Increased process file limit to {n}"),
-        Err(e) => warn_report!(e, "Error while increasing file limit"),
-    }
+    // Try to raise the open file limit as much as we can.
+    try_raise_file_limit();
 
     let config = load_config(&global_args)?;
 
@@ -403,4 +392,23 @@ enum MainloopStatus<T> {
     Finished(T),
     /// The future was cancelled due to a ctrl-c event.
     CtrlC,
+}
+
+/// Raise the open file limit as much as we can.
+///
+/// Any errors are logged and ignored.
+fn try_raise_file_limit() {
+    // Raise the open file limit to the maximum allowed.
+    //
+    // We don't make this limit configurable within arti-relay
+    // since it's not available on all platforms,
+    // and we expect that users would be better off using standard operating system
+    // utilities (ulimit, prlimit, systemd's `LimitNOFILE`, etc) for configuring this.
+    //
+    // TODO: This logs "Increased process file limit" even on unsupported platforms.
+    // https://gitlab.torproject.org/tpo/core/arti/-/work_items/2929
+    match file_limit::raise_max(u64::MAX) {
+        Ok(n) => debug!("Increased process file limit to {n}"),
+        Err(e) => warn_report!(e, "Error while increasing file limit"),
+    }
 }
