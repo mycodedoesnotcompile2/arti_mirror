@@ -102,8 +102,6 @@ enum ExecSuccess {
         /// Might be [`None`] if our time limit for serving the current
         /// consensus was reached prior to us being able to fully download all
         /// descriptors.
-        // TODO DIRMIRROR: Is the use of a Timestamp, opposed to an Instant,
-        // sensible as the return type?
         restart_time: Option<Timestamp>,
     },
 }
