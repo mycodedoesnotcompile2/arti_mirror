@@ -299,6 +299,8 @@ enum ConsensusBoundData<T: FlavoredConsensusUnverified> {
         /// Right now, this state gets cleaned, everytime we restart or obtain
         /// a new consensus.  This is probably okay, as we most likely do not
         /// want to store it on disk.
+        /// If we did store it to disk we would have to tag it with our software version,
+        /// since a newer version might be able to parse the descriptor even if we can't.
         futile: Box<FutileDescriptors>,
     },
 }
@@ -1222,6 +1224,9 @@ impl<T: FlavoredConsensusUnverified> DescriptorDownloader<T> for RdDownloader {
 
 /// Helper struct for [`RdDownloader`] obtaining and wrapping the SHA-1 of a
 /// router descriptor if the parser has failed.
+///
+/// Invariant: the SHA1 is of a routerdesc that we cannot parse,
+/// such that there is never any point us requesting that routerdesc.
 #[derive(Debug, PartialEq, Eq)]
 struct RdRefused(Sha1);
 
