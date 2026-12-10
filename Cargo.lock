@@ -253,6 +253,7 @@ dependencies = [
  "pin-project",
  "postage",
  "regex",
+ "rlimit",
  "rustls",
  "safelog",
  "serde",
