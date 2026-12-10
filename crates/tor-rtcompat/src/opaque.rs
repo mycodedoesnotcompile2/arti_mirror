@@ -9,6 +9,8 @@ define_derive_deftly! {
     /// implementation of $t.
     OpaqueRuntime for struct, expect items, beta_deftly:
 
+    ${define TR { $crate::traits }}
+
     ${define MTY $( $loop_exactly_1 $ftype )}
     ${define MEMBER $( $loop_exactly_1 $fname )}
 
@@ -21,13 +23,13 @@ define_derive_deftly! {
         }
     }
 
-    ${impl $crate::traits::Blocking} {
-        type ThreadHandle<T: Send + 'static> = <$MTY as $crate::traits::Blocking>::ThreadHandle<T>;
+    ${impl $TR::Blocking} {
+        type ThreadHandle<T: Send + 'static> = <$MTY as $TR::Blocking>::ThreadHandle<T>;
 
         // `track_caller` required for tokio-console
         #[inline]
         #[track_caller]
-        fn spawn_blocking<F, T>(&self, f: F) -> <$MTY as $crate::traits::Blocking>::ThreadHandle<T>
+        fn spawn_blocking<F, T>(&self, f: F) -> <$MTY as $TR::Blocking>::ThreadHandle<T>
         where
             F: FnOnce() -> T + Send + 'static,
             T: Send + 'static,
@@ -47,7 +49,7 @@ define_derive_deftly! {
         }
     }
 
-    ${impl $crate::traits::ToplevelBlockOn} {
+    ${impl $TR::ToplevelBlockOn} {
         // `track_caller` required for tokio-console
         #[inline]
         #[track_caller]
@@ -57,8 +59,8 @@ define_derive_deftly! {
 
     }
 
-    ${impl $crate::traits::SleepProvider} {
-        type SleepFuture = <$MTY as $crate::traits::SleepProvider>::SleepFuture;
+    ${impl $TR::SleepProvider} {
+        type SleepFuture = <$MTY as $TR::SleepProvider>::SleepFuture;
         #[inline]
         fn sleep(&self, duration: std::time::Duration) -> Self::SleepFuture {
             self.$MEMBER.sleep(duration)
@@ -73,11 +75,11 @@ define_derive_deftly! {
     }
 
     #[async_trait::async_trait]
-    ${impl $crate::traits::NetStreamProvider<std::net::SocketAddr>} {
-        type Stream = <$MTY as $crate::traits::NetStreamProvider>::Stream;
-        type Listener = <$MTY as $crate::traits::NetStreamProvider>::Listener;
-        type ConnectOptions = <$MTY as $crate::traits::NetStreamProvider>::ConnectOptions;
-        type ListenOptions = <$MTY as $crate::traits::NetStreamProvider>::ListenOptions;
+    ${impl $TR::NetStreamProvider<std::net::SocketAddr>} {
+        type Stream = <$MTY as $TR::NetStreamProvider>::Stream;
+        type Listener = <$MTY as $TR::NetStreamProvider>::Listener;
+        type ConnectOptions = <$MTY as $TR::NetStreamProvider>::ConnectOptions;
+        type ListenOptions = <$MTY as $TR::NetStreamProvider>::ListenOptions;
         #[inline]
         #[tracing::instrument(skip_all, level = "trace")]
         async fn connect(
@@ -97,11 +99,11 @@ define_derive_deftly! {
         }
     }
     #[async_trait::async_trait]
-    ${impl $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr>} {
-        type Stream = <$MTY as $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::Stream;
-        type Listener = <$MTY as $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::Listener;
-        type ConnectOptions = <$MTY as $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::ConnectOptions;
-        type ListenOptions = <$MTY as $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::ListenOptions;
+    ${impl $TR::NetStreamProvider<tor_general_addr::unix::SocketAddr>} {
+        type Stream = <$MTY as $TR::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::Stream;
+        type Listener = <$MTY as $TR::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::Listener;
+        type ConnectOptions = <$MTY as $TR::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::ConnectOptions;
+        type ListenOptions = <$MTY as $TR::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::ListenOptions;
         #[inline]
         #[tracing::instrument(skip_all, level = "trace")]
         async fn connect(
@@ -121,33 +123,33 @@ define_derive_deftly! {
         }
     }
 
-    ${impl<S, $tgens> $crate::traits::TlsProvider<S> for $ttype
-    where S: futures::AsyncRead + futures::AsyncWrite + $crate::traits::StreamOps + Unpin + Send + 'static,
+    ${impl<S, $tgens> $TR::TlsProvider<S> for $ttype
+    where S: futures::AsyncRead + futures::AsyncWrite + $TR::StreamOps + Unpin + Send + 'static,
           $twheres
     }
     {
-        type Connector = <$MTY as $crate::traits::TlsProvider<S>>::Connector;
-        type TlsStream = <$MTY as $crate::traits::TlsProvider<S>>::TlsStream;
-        type Acceptor = <$MTY as $crate::traits::TlsProvider<S>>::Acceptor;
-        type TlsServerStream = <$MTY as $crate::traits::TlsProvider<S>>::TlsServerStream;
+        type Connector = <$MTY as $TR::TlsProvider<S>>::Connector;
+        type TlsStream = <$MTY as $TR::TlsProvider<S>>::TlsStream;
+        type Acceptor = <$MTY as $TR::TlsProvider<S>>::Acceptor;
+        type TlsServerStream = <$MTY as $TR::TlsProvider<S>>::TlsServerStream;
 
         #[inline]
         fn tls_connector(&self) -> Self::Connector {
             self.$MEMBER.tls_connector()
         }
         #[inline]
-        fn tls_acceptor(&self, settings: $crate::traits::TlsAcceptorSettings) -> std::io::Result<Self::Acceptor> {
-           <$MTY as $crate::traits::TlsProvider<S>>::tls_acceptor(&self.$MEMBER, settings)
+        fn tls_acceptor(&self, settings: $TR::TlsAcceptorSettings) -> std::io::Result<Self::Acceptor> {
+           <$MTY as $TR::TlsProvider<S>>::tls_acceptor(&self.$MEMBER, settings)
         }
         #[inline]
         fn supports_keying_material_export(&self) -> bool {
-            <$MTY as $crate::traits::TlsProvider<S>>::supports_keying_material_export(&self.$MEMBER)
+            <$MTY as $TR::TlsProvider<S>>::supports_keying_material_export(&self.$MEMBER)
         }
     }
 
     #[async_trait::async_trait]
-    ${impl $crate::traits::UdpProvider} {
-        type UdpSocket = <$MTY as $crate::traits::UdpProvider>::UdpSocket;
+    ${impl $TR::UdpProvider} {
+        type UdpSocket = <$MTY as $TR::UdpProvider>::UdpSocket;
 
         #[inline]
         async fn bind(&self, addr: &std::net::SocketAddr) -> std::io::Result<Self::UdpSocket> {
@@ -155,8 +157,8 @@ define_derive_deftly! {
         }
     }
 
-    ${impl $crate::traits::JoinSetProvider} {
-        type JoinSet<T: Send + Sync + 'static> = <$MTY as $crate::traits::JoinSetProvider>::JoinSet<T>;
+    ${impl $TR::JoinSetProvider} {
+        type JoinSet<T: Send + Sync + 'static> = <$MTY as $TR::JoinSetProvider>::JoinSet<T>;
 
         fn new_join_set<T>(&self) -> Self::JoinSet<T>
         where T: Send + Sync + 'static {
