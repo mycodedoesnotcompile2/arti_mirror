@@ -324,6 +324,8 @@ impl TorAddr {
             .as_bool()
             .unwrap_or(cfg.allow_local_addrs);
 
+        // NOTE: We should be careful when changing the addresses used for this check.
+        // By changing these addresses, old clients can become distinguishable from new clients.
         if !allow_local_addrs && !self.is_globally_reachable_unicast() {
             return Err(ErrorDetail::LocalAddress);
         }
@@ -501,6 +503,10 @@ impl Host {
 // TODO: we may want to rewrite this function using IpAddr::is_global() once
 // that becomes stable.
 pub(crate) fn is_globally_reachable_unicast(addr: IpAddr) -> bool {
+    // NOTE: We should be careful when changing the addresses used for this check.
+    // This is used by `TorAddr::is_globally_reachable_unicast()`,
+    // and by changing these addresses, old clients can become distinguishable from new clients.
+
     // This ensures we handle IPv4-mapped addresses correctly
     let addr = addr.to_canonical();
     // TODO: use is_global once it's stable, perhaps.
