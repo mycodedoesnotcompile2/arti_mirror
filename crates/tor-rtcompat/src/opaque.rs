@@ -12,8 +12,7 @@ define_derive_deftly! {
     ${define MTY $( $loop_exactly_1 $ftype )}
     ${define MEMBER $( $loop_exactly_1 $fname )}
 
-    // XXXX use $impl
-    impl futures::task::Spawn for $ttype {
+    ${impl futures::task::Spawn} {
         // `track_caller` required for tokio-console
         #[inline]
         #[track_caller]
@@ -22,7 +21,7 @@ define_derive_deftly! {
         }
     }
 
-    impl $crate::traits::Blocking for $ttype {
+    ${impl $crate::traits::Blocking} {
         type ThreadHandle<T: Send + 'static> = <$MTY as $crate::traits::Blocking>::ThreadHandle<T>;
 
         // `track_caller` required for tokio-console
@@ -48,7 +47,7 @@ define_derive_deftly! {
         }
     }
 
-    impl $crate::traits::ToplevelBlockOn for $ttype {
+    ${impl $crate::traits::ToplevelBlockOn} {
         // `track_caller` required for tokio-console
         #[inline]
         #[track_caller]
@@ -58,7 +57,7 @@ define_derive_deftly! {
 
     }
 
-    impl $crate::traits::SleepProvider for $ttype {
+    ${impl $crate::traits::SleepProvider} {
         type SleepFuture = <$MTY as $crate::traits::SleepProvider>::SleepFuture;
         #[inline]
         fn sleep(&self, duration: std::time::Duration) -> Self::SleepFuture {
@@ -66,7 +65,7 @@ define_derive_deftly! {
         }
     }
 
-    impl $crate::CoarseTimeProvider for $ttype {
+    ${impl $crate::CoarseTimeProvider} {
         #[inline]
         fn now_coarse(&self) -> $crate::CoarseInstant {
             self.$MEMBER.now_coarse()
@@ -74,7 +73,7 @@ define_derive_deftly! {
     }
 
     #[async_trait::async_trait]
-    impl $crate::traits::NetStreamProvider<std::net::SocketAddr> for $ttype {
+    ${impl $crate::traits::NetStreamProvider<std::net::SocketAddr>} {
         type Stream = <$MTY as $crate::traits::NetStreamProvider>::Stream;
         type Listener = <$MTY as $crate::traits::NetStreamProvider>::Listener;
         type ConnectOptions = <$MTY as $crate::traits::NetStreamProvider>::ConnectOptions;
@@ -98,7 +97,7 @@ define_derive_deftly! {
         }
     }
     #[async_trait::async_trait]
-    impl $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr> for $ttype {
+    ${impl $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr>} {
         type Stream = <$MTY as $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::Stream;
         type Listener = <$MTY as $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::Listener;
         type ConnectOptions = <$MTY as $crate::traits::NetStreamProvider<tor_general_addr::unix::SocketAddr>>::ConnectOptions;
@@ -122,8 +121,10 @@ define_derive_deftly! {
         }
     }
 
-    impl<S> $crate::traits::TlsProvider<S> for $ttype
+    ${impl<S, $tgens> $crate::traits::TlsProvider<S> for $ttype
     where S: futures::AsyncRead + futures::AsyncWrite + $crate::traits::StreamOps + Unpin + Send + 'static,
+          $twheres
+    }
     {
         type Connector = <$MTY as $crate::traits::TlsProvider<S>>::Connector;
         type TlsStream = <$MTY as $crate::traits::TlsProvider<S>>::TlsStream;
@@ -145,7 +146,7 @@ define_derive_deftly! {
     }
 
     #[async_trait::async_trait]
-    impl $crate::traits::UdpProvider for $ttype {
+    ${impl $crate::traits::UdpProvider} {
         type UdpSocket = <$MTY as $crate::traits::UdpProvider>::UdpSocket;
 
         #[inline]
@@ -154,7 +155,7 @@ define_derive_deftly! {
         }
     }
 
-    impl $crate::traits::JoinSetProvider for $ttype {
+    ${impl $crate::traits::JoinSetProvider} {
         type JoinSet<T: Send + Sync + 'static> = <$MTY as $crate::traits::JoinSetProvider>::JoinSet<T>;
 
         fn new_join_set<T>(&self) -> Self::JoinSet<T>
@@ -163,7 +164,7 @@ define_derive_deftly! {
         }
     }
 
-    impl std::fmt::Debug for $ttype {
+    ${impl std::fmt::Debug} {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct(stringify!($ttype)).finish_non_exhaustive()
         }
@@ -173,7 +174,7 @@ define_derive_deftly! {
     #[allow(unused)]
     const _ : () = {
         fn assert_runtime<R: $crate::Runtime>() {}
-        fn check() {
+        fn check<$tgens>() where $twheres {
             assert_runtime::<$ttype>();
         }
     };
