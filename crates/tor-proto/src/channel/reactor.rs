@@ -6,6 +6,8 @@
 //! TODO: I have zero confidence in the close-and-cleanup behavior here,
 //! or in the error handling behavior.
 
+mod queue;
+
 use super::circmap::{CircEnt, CircMap};
 use crate::circuit::CircuitRxSender;
 use crate::client::circuit::padding::{

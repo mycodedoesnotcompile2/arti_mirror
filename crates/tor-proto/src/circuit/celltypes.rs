@@ -9,6 +9,7 @@ use std::fmt::{self, Display};
 use tor_cell::chancell::BoxedCellBody;
 use tor_cell::chancell::msg::{self as chanmsg};
 use tor_cell::restricted_msg;
+use tor_memquota::derive_deftly_template_HasMemoryCost;
 
 define_derive_deftly! {
     /// Derives a `TryFrom<AnyChanMsg>` implementation for enums
@@ -60,7 +61,7 @@ restricted_msg! {
 #[derive(Debug, Deftly)]
 #[allow(unreachable_pub)] // Only `pub` with feature `testing`; otherwise, visible in crate
 #[allow(clippy::exhaustive_enums)]
-#[derive_deftly(RestrictedChanMsgSet)]
+#[derive_deftly(RestrictedChanMsgSet, HasMemoryCost)]
 #[deftly(usage = "in response to circuit creation")]
 pub enum CreateResponse {
     /// Destroy cell: the CREATE failed.
