@@ -1,14 +1,19 @@
 //! Declare a macro for making opaque runtime wrappers.
+#![allow(unused)] // Can be unused if no runtimes are declared.
 
+use derive_deftly::define_derive_deftly;
+
+define_derive_deftly! {
 /// Implement delegating implementations of the runtime traits for a type $t
 /// whose member $r implements Runtime.  Used to hide the details of the
 /// implementation of $t.
-#[allow(unused)] // Can be unused if no runtimes are declared.
-macro_rules! implement_opaque_runtime {
-{
-    $ttype:ty { $MEMBER:ident : $MTY:ty }
-} => {
+// XXXX ^ indent
+    OpaqueRuntime for struct, expect items, beta_deftly:
 
+    ${define MTY $( $loop_exactly_1 $ftype )}
+    ${define MEMBER $( $loop_exactly_1 $fname )}
+
+    // XXXX use $impl
     impl futures::task::Spawn for $ttype {
         // `track_caller` required for tokio-console
         #[inline]
@@ -174,7 +179,3 @@ macro_rules! implement_opaque_runtime {
         }
     };
 }
-}
-
-#[allow(unused)] // Can be unused if no runtimes are declared.
-pub(crate) use implement_opaque_runtime;

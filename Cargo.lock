@@ -8619,6 +8619,7 @@ dependencies = [
  "blocking",
  "cfg-if",
  "coarsetime",
+ "derive-deftly",
  "derive_builder_fork_arti",
  "derive_more",
  "dyn-clone",
