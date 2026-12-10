@@ -98,11 +98,7 @@ enum ExecSuccess {
     /// optionally wait until `restart_time` in the case that it is [`Some`].
     Finished {
         /// The point in time at which we should start again.
-        ///
-        /// Might be [`None`] if our time limit for serving the current
-        /// consensus was reached prior to us being able to fully download all
-        /// descriptors.
-        restart_time: Option<Timestamp>,
+        restart_time: Timestamp,
     },
 }
 
@@ -472,8 +468,10 @@ impl<T: FlavoredConsensusUnverified> StaticEngine<T> {
                                 serve_until: ttl, ..
                             },
                         ..
-                    } if *ttl > now => Some(*ttl),
-                    _ => None,
+                    } => *ttl,
+                    // This is not very nice but we will fix this with a
+                    // refactoring of ConsensusBoundData as a struct.
+                    ConsensusBoundData::None => now,
                 };
                 return Ok(ExecSuccess::Finished { restart_time });
             }
