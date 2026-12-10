@@ -32,7 +32,7 @@ pub use TokioRustlsRuntime as PreferredRuntime;
 /// implementations for Tokio's time, net, and io facilities, but we have
 /// no good way to check that when creating this object.
 #[derive(Clone, Deftly)]
-#[derive_deftly(OpaqueRuntime)]
+#[derive_deftly(OpaqueRuntime, tor_basic_utils::EnsureAlwaysSendSync)]
 #[cfg(feature = "native-tls")]
 pub struct TokioNativeTlsRuntime {
     /// The actual [`CompoundRuntime`] that implements this.
@@ -53,7 +53,7 @@ type HandleInner = CompoundRuntime<
 
 /// A [`Runtime`](crate::Runtime) built around a Handle to a tokio runtime, and `rustls`.
 #[derive(Clone, Deftly)]
-#[derive_deftly(OpaqueRuntime)]
+#[derive_deftly(OpaqueRuntime, tor_basic_utils::EnsureAlwaysSendSync)]
 #[cfg(feature = "rustls")]
 pub struct TokioRustlsRuntime {
     /// The actual [`CompoundRuntime`] that implements this.

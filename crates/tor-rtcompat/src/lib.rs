@@ -155,7 +155,7 @@ use tokio as preferred_backend_mod;
     any(feature = "async-std", feature = "tokio")
 ))]
 #[derive(Clone, Deftly)]
-#[derive_deftly(OpaqueRuntime)]
+#[derive_deftly(OpaqueRuntime, tor_basic_utils::EnsureAlwaysSendSync)]
 pub struct PreferredRuntime {
     /// The underlying runtime object.
     inner: preferred_backend_mod::PreferredRuntime,

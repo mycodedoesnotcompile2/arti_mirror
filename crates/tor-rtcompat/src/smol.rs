@@ -26,7 +26,7 @@ pub use SmolRustlsRuntime as PreferredRuntime;
 
 /// A [`Runtime`](crate::Runtime) powered by smol and native-tls.
 #[derive(Clone, Deftly)]
-#[derive_deftly(OpaqueRuntime)]
+#[derive_deftly(OpaqueRuntime, tor_basic_utils::EnsureAlwaysSendSync)]
 #[cfg(feature = "native-tls")]
 pub struct SmolNativeTlsRuntime {
     /// The actual runtime object.
@@ -47,7 +47,7 @@ type NativeTlsInner = CompoundRuntime<
 
 /// A [`Runtime`](crate::Runtime) powered by smol and rustls.
 #[derive(Clone, Deftly)]
-#[derive_deftly(OpaqueRuntime)]
+#[derive_deftly(OpaqueRuntime, tor_basic_utils::EnsureAlwaysSendSync)]
 #[cfg(feature = "rustls")]
 pub struct SmolRustlsRuntime {
     /// The actual runtime object.
