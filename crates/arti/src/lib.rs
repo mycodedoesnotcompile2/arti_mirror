@@ -153,6 +153,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 #[allow(unused_imports)]
 use tracing::{error, info, instrument, warn};
 
+use crate::logging::LogGuards;
 #[cfg(any(
     feature = "hsc",
     feature = "onion-service-service",
@@ -470,20 +471,26 @@ where
 /// Currently, might panic if wrong arguments are specified.
 #[cfg_attr(feature = "experimental-api", visibility::make(pub))]
 #[instrument(skip_all, level = "trace")]
-fn main_main<I, T>(cli_args: I) -> Result<()>
+fn main_main<I, T>(cli_args: I) -> (Option<LogGuards>, Result<()>)
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
     let (runtime, matches, cfg_sources, loaded_cfg_tree, config, client_config, log_mistrust) =
-        gather_config_elements(cli_args)?;
+        match gather_config_elements(cli_args) {
+            Ok(elements) => elements,
+            Err(e) => return (None, Err(e)),
+        };
 
-    let _log_guards = logging::setup_logging(
+    let log_guards = match logging::setup_logging(
         config.logging(),
         &log_mistrust,
         client_config.as_ref(),
         matches.get_one::<String>("loglevel").map(|s| s.as_str()),
-    )?;
+    ) {
+        Ok(log_guards) => Some(log_guards),
+        Err(e) => return (None, Err(e)),
+    };
 
     if !config.application().allow_running_as_root {
         process::exit_if_root();
@@ -495,19 +502,22 @@ where
             error!(
                 "Encountered a problem while enabling hardening. To disable this feature, set application.permit_debugging to true."
             );
-            return Err(e.into());
+            return (log_guards, Err(e.into()));
         }
     }
 
     // Check for the "proxy" subcommand.
     if let Some(proxy_matches) = matches.subcommand_matches("proxy") {
-        return subcommands::proxy::run(
-            runtime,
-            proxy_matches,
-            cfg_sources,
-            loaded_cfg_tree,
-            config,
-            client_config,
+        return (
+            log_guards,
+            subcommands::proxy::run(
+                runtime,
+                proxy_matches,
+                cfg_sources,
+                loaded_cfg_tree,
+                config,
+                client_config,
+            ),
         );
     }
 
@@ -515,9 +525,9 @@ where
     cfg_if::cfg_if! {
         if #[cfg(feature = "onion-service-cli-extra")] {
             if let Some(keys_matches) = matches.subcommand_matches("keys") {
-                return subcommands::keys::run(runtime, keys_matches, &config, &client_config);
+                return (log_guards, subcommands::keys::run(runtime, keys_matches, &config, &client_config));
             } else if let Some(raw_matches) = matches.subcommand_matches("keys-raw") {
-                return subcommands::raw::run(runtime, raw_matches, &client_config);
+                return (log_guards, subcommands::raw::run(runtime, raw_matches, &client_config));
             }
         }
     }
@@ -526,7 +536,7 @@ where
     cfg_if::cfg_if! {
         if #[cfg(feature = "onion-service-service")] {
             if let Some(hss_matches) = matches.subcommand_matches("hss") {
-                return subcommands::hss::run(runtime, hss_matches, &config, &client_config);
+                return (log_guards, subcommands::hss::run(runtime, hss_matches, &config, &client_config));
             }
         }
     }
@@ -535,7 +545,7 @@ where
     cfg_if::cfg_if! {
         if #[cfg(feature = "hsc")] {
             if let Some(hsc_matches) = matches.subcommand_matches("hsc") {
-                return subcommands::hsc::run(runtime, hsc_matches, &client_config);
+                return (log_guards, subcommands::hsc::run(runtime, hsc_matches, &client_config));
             }
         }
     }
@@ -570,11 +580,14 @@ where
 /// to get you the stable API you need.
 pub fn main() {
     match main_main(std::env::args_os()) {
-        Ok(()) => {}
-        Err(e) => {
+        (_, Ok(())) => {}
+        (log_guards, Err(e)) => {
             use arti_client::HintableError;
             if let Some(hint) = e.hint() {
-                info!("{}", hint);
+                match log_guards {
+                    Some(_) => info!("{}", hint),
+                    None => eprintln!("{}", hint),
+                };
             }
 
             match e.downcast_ref::<clap::Error>() {
