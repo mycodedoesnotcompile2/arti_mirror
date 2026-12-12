@@ -15,6 +15,7 @@ since the json format is unstable.
 Known to work with nightly from 2026-10-23.
 """
 
+import functools
 import io
 import json
 import os
@@ -633,12 +634,26 @@ class RpcUniverse:
         """
         return self.rustdoc[ident.crate()].get_doc(ident)
 
+    @functools.cached_property
+    def method_links(self):
+        """Map Rustdoc URLs to local method links once Rustdoc has loaded."""
+        links = {}
+        for name, info in self.methods.items():
+            # The URL identifies both the full path and the Rustdoc item kind.
+            url = self.get_rustdoc_url(info["method_type"])
+            # Multiple names for one type have no canonical local destination.
+            links[url] = None if url in links else f"#method:{name}"
+        return links
+
     def get_link_table(self, ident):
         """
         Return a link table to interpret links in the rustdoc
         for the object `ident`.
         """
-        return self.rustdoc[ident.crate()].get_link_table(ident)
+        table = self.rustdoc[ident.crate()].get_link_table(ident)
+        return {
+            label: self.method_links.get(url) or url for label, url in table.items()
+        }
 
     def get_rustdoc_url(self, ident):
         """
@@ -808,8 +823,11 @@ class Rustdoc:
 
         self.idx_by_ident = dict()
         for idx, obj in self.doc["paths"].items():
-            path = "::".join(obj["path"])
-            self.idx_by_ident[RustIdent(path)] = idx
+            ident = RustIdent("::".join(obj["path"]))
+            # We look up types by name. A macro or value can share a type's path.
+            is_adt = obj["kind"] in ("struct", "enum", "union")
+            if is_adt or ident not in self.idx_by_ident:
+                self.idx_by_ident[ident] = idx
 
     def get_doc(self, ident):
         """
