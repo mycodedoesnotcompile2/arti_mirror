@@ -6,8 +6,9 @@
 //! TODO: I have zero confidence in the close-and-cleanup behavior here,
 //! or in the error handling behavior.
 
-mod queue;
+pub(super) mod queue;
 
+use self::queue::{OutboundCells, ReactorGeneratedCell};
 use super::circmap::{CircEnt, CircMap};
 use crate::circuit::CircuitRxSender;
 use crate::client::circuit::padding::{
@@ -18,7 +19,7 @@ use crate::{Error, HopNum, Result};
 use tor_async_utils::SinkPrepareExt as _;
 use tor_async_utils::oneshot_broadcast;
 use tor_cell::chancell::ChanMsg;
-use tor_cell::chancell::msg::{Destroy, DestroyReason, Padding, PaddingNegotiate};
+use tor_cell::chancell::msg::{DestroyReason, Padding, PaddingNegotiate};
 use tor_cell::chancell::{AnyChanCell, CircId, msg::AnyChanMsg};
 use tor_error::debug_report;
 use tor_rtcompat::{DynTimeProvider, Runtime};
@@ -31,6 +32,7 @@ use tor_rtcompat::StreamOps;
 use futures::channel::mpsc;
 use oneshot_fused_workaround as oneshot;
 
+use futures::FutureExt as _;
 use futures::Sink;
 use futures::StreamExt as _;
 use futures::sink::SinkExt;
@@ -53,6 +55,7 @@ use {
     crate::circuit::celltypes::CreateRequest,
     crate::relay::channel::create_handler::{CreateRequestHandler, RelayCircComponents},
     std::sync::Weak,
+    tor_cell::chancell::msg::Destroy,
     tor_llcrypto::pk::ed25519::Ed25519Identity,
     tor_llcrypto::pk::rsa::RsaIdentity,
 };
@@ -144,10 +147,11 @@ pub struct Reactor<R: Runtime> {
     /// A oneshot sender that is used to alert other tasks when this reactor is
     /// finally dropped.
     pub(super) reactor_closed_tx: oneshot_broadcast::Sender<Result<CloseInfo>>,
-    /// A receiver for cells to be sent on this reactor's sink.
+    /// The queue of cells to be sent on this reactor's sink.
     ///
-    /// `Channel` objects have a sender that can send cells here.
-    pub(super) cells: super::CellRx,
+    /// `Channel` objects have a sender that can send cells here and the reactor enqueues
+    /// the cells it generates itself.
+    pub(super) cells: OutboundCells,
     /// A Stream from which we can read `ChanCell`s.
     ///
     /// This should be backed by a TLS connection if you want it to be secure.
@@ -292,7 +296,7 @@ impl<R: Runtime> Reactor<R> {
                 }
 
                 select_biased! {
-                    n = self.cells.next() => {
+                    n = self.cells.next().fuse() => {
                         // Note transmission on *input* to the reactor, not ultimate
                         // transmission.  Ideally we would tap into the TCP stream at the far
                         // end of our TLS or perhaps during encoding on entry to the TLS, but
@@ -351,7 +355,7 @@ impl<R: Runtime> Reactor<R> {
                     }
                     Some(x) => x,
                 };
-                self.handle_control(ctrl).await?;
+                self.handle_control(ctrl)?;
             }
 
             ret = self.padding_event_stream.next() => {
@@ -372,7 +376,7 @@ impl<R: Runtime> Reactor<R> {
 
     /// Handle a CtrlMsg other than Shutdown.
     #[instrument(level = "trace", skip(self))] // Intentionally omitting skip_all, msg is useful and not sensitive
-    async fn handle_control(&mut self, msg: CtrlMsg) -> Result<()> {
+    fn handle_control(&mut self, msg: CtrlMsg) -> Result<()> {
         trace!(
             channel_id = %self,
             msg = ?msg,
@@ -381,7 +385,7 @@ impl<R: Runtime> Reactor<R> {
 
         match msg {
             CtrlMsg::Shutdown | CtrlMsg::ShutdownIfUnused => panic!(), // was handled in reactor loop.
-            CtrlMsg::CloseCircuit(id) => self.outbound_destroy_circ(id).await?,
+            CtrlMsg::CloseCircuit(id) => self.outbound_destroy_circ(id)?,
             CtrlMsg::AllocateCircuit {
                 created_sender,
                 sender,
@@ -680,7 +684,7 @@ impl<R: Runtime> Reactor<R> {
                     }
                     // The circuit's queue is full or its receiver went away,
                     // so we should destroy the circuit.
-                    self.outbound_destroy_circ(circid).await?;
+                    self.outbound_destroy_circ(circid)?;
                 }
                 Ok(())
             }
@@ -695,7 +699,7 @@ impl<R: Runtime> Reactor<R> {
                     // so we should destroy the circuit.
                     // We send a DESTROY on our own channel, and the circuit reactor should have
                     // taken care of sending a DESTROY on the other channel.
-                    self.outbound_destroy_circ(circid).await?;
+                    self.outbound_destroy_circ(circid)?;
                 }
                 Ok(())
             }
@@ -753,15 +757,13 @@ impl<R: Runtime> Reactor<R> {
             // chance to notice.
             // We'll just try to reject the new circuit request and let the reactor shut down
             // normally, rather than return an error.
-            let destroy = Destroy::new(DestroyReason::NONE);
-            let destroy = AnyChanCell::new(Some(circid), destroy.into());
-
             debug!(
-                "Unable to upgrade weak `Channel` while handling {}; sending {}",
+                "Unable to upgrade weak `Channel` while handling {}; sending DESTROY",
                 msg.cmd(),
-                destroy.msg().cmd(),
             );
-            return self.send_cell(destroy).await;
+            return self
+                .cells
+                .enqueue(ReactorGeneratedCell::Destroy(circid, DestroyReason::NONE));
         };
 
         // Allocate an internal circuit ID, regardless of if the create fails or not.
@@ -804,8 +806,8 @@ impl<R: Runtime> Reactor<R> {
             Err(destroy) => CreateResponse::Destroy(destroy),
         };
 
-        let response = AnyChanCell::new(Some(circid), response.into());
-        self.send_cell(response).await
+        self.cells
+            .enqueue(ReactorGeneratedCell::CreateResponse(circid, response))
     }
 
     /// Handle a CREATED{_FAST,2} cell by passing it on to the appropriate
@@ -919,18 +921,12 @@ impl<R: Runtime> Reactor<R> {
         }
     }
 
-    /// Helper: send a cell on the outbound sink.
-    async fn send_cell(&mut self, cell: AnyChanCell) -> Result<()> {
-        self.output.send(cell).await?;
-        Ok(())
-    }
-
-    /// Called when a circuit goes away: sends a DESTROY cell and removes
+    /// Called when a circuit goes away: queues a DESTROY cell and removes
     /// the circuit.
     ///
     /// No-op if the circuit has already gone away,
     /// (for example if we have already received DESTROY).
-    async fn outbound_destroy_circ(&mut self, id: CircId) -> Result<()> {
+    fn outbound_destroy_circ(&mut self, id: CircId) -> Result<()> {
         if !self.circs.is_open(id) {
             return Ok(());
         }
@@ -940,11 +936,8 @@ impl<R: Runtime> Reactor<R> {
         // can be done with it.
         self.circs.remove(id);
         self.update_disused_since();
-        let destroy = Destroy::new(DestroyReason::NONE).into();
-        let cell = AnyChanCell::new(Some(id), destroy);
-        self.send_cell(cell).await?;
-
-        Ok(())
+        self.cells
+            .enqueue(ReactorGeneratedCell::Destroy(id, DestroyReason::NONE))
     }
 
     /// Update disused timestamp with current time if this channel is no longer used
@@ -1162,6 +1155,8 @@ pub(crate) mod test {
             reactor.run_once().await.unwrap();
             let ent = reactor.circs.get_mut(id);
             assert!(ent.is_none());
+            // The DESTROY is queued; another run sends it.
+            reactor.run_once().await.unwrap();
             let cell = output.next().await.unwrap();
             assert_eq!(cell.circid(), Some(id));
             assert!(matches!(cell.msg(), AnyChanMsg::Destroy(_)));
