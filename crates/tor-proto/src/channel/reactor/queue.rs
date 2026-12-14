@@ -5,7 +5,7 @@ use futures::StreamExt as _;
 use futures::stream::Fuse;
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use tor_async_utils::SinkTrySend as _;
 use tor_cell::chancell::msg::{AnyChanMsg, Destroy, DestroyReason};
@@ -15,6 +15,7 @@ use tor_memquota::derive_deftly_template_HasMemoryCost;
 use tor_memquota::mq_queue::{self, ChannelSpec as _, MpscUnboundedSpec};
 use tor_rtcompat::DynTimeProvider;
 
+use crate::channel::circmap::CircMap;
 use crate::channel::{CellRx, ChanCellQueueEntry};
 use crate::circuit::celltypes::CreateResponse;
 use crate::memquota::{ChannelAccount, SpecificAccount as _};
@@ -130,20 +131,24 @@ impl OutboundCells {
     ///
     /// Closure of the reactor generated queue closes this outbound queue. Once this
     /// method returns `None`, it returns `None` on all subsequent calls.
-    //
-    // TODO(relay): This will need the CircMap to drop cells from closed circuits.
-    pub(super) async fn next(&mut self) -> Option<ChanCellQueueEntry> {
-        poll_fn(|cx| self.poll_next(cx)).await
+    ///
+    /// Circuit cells for a circuit that is not in `circs` anymore are dropped.
+    pub(super) async fn next(&mut self, circs: &CircMap) -> Option<ChanCellQueueEntry> {
+        poll_fn(|cx| self.poll_next(circs, cx)).await
     }
 
     /// Poll for the next outbound cell. See [`OutboundCells::next`].
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<ChanCellQueueEntry>> {
+    fn poll_next(
+        &mut self,
+        circs: &CircMap,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<ChanCellQueueEntry>> {
         if self.unusable {
             return Poll::Ready(None);
         }
         let preferred = self.next_source;
         for source in [preferred, preferred.next()] {
-            match self.poll_source(source, cx) {
+            match self.poll_source(source, circs, cx) {
                 // We have a cell ready!
                 Poll::Ready(Some(cell)) => {
                     self.next_source = source.next();
@@ -173,10 +178,22 @@ impl OutboundCells {
     fn poll_source(
         &mut self,
         source: Source,
+        circs: &CircMap,
         cx: &mut Context<'_>,
     ) -> Poll<Option<ChanCellQueueEntry>> {
         match source {
-            Source::Circuit => self.circuit_cells.poll_next_unpin(cx),
+            Source::Circuit => loop {
+                match ready!(self.circuit_cells.poll_next_unpin(cx)) {
+                    // Discard cells queued for a circuit that has since gone away.
+                    //
+                    // This is not a dropmark vector because these are our cells we own
+                    // that were never sent nor received from the network.
+                    Some((cell, _)) if cell.circid().is_some_and(|id| !circs.is_open(id)) => {
+                        continue;
+                    }
+                    other => return Poll::Ready(other),
+                }
+            },
             Source::Reactor => self.generated_cells_rx.poll_next_unpin(cx).map(|cell| {
                 let cell = cell?;
                 self.generated_cells_count = self.generated_cells_count.saturating_sub(1);

@@ -296,7 +296,7 @@ impl<R: Runtime> Reactor<R> {
                 }
 
                 select_biased! {
-                    n = self.cells.next().fuse() => {
+                    n = self.cells.next(&self.circs).fuse() => {
                         // Note transmission on *input* to the reactor, not ultimate
                         // transmission.  Ideally we would tap into the TCP stream at the far
                         // end of our TLS or perhaps during encoding on entry to the TLS, but
