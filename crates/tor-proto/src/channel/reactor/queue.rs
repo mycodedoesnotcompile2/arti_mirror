@@ -226,3 +226,100 @@ impl From<ReactorGeneratedCell> for AnyChanCell {
         AnyChanCell::new(Some(circid), msg)
     }
 }
+
+#[cfg(test)]
+mod test {
+    // @@ begin test lint list maintained by maint/add_warning @@
+    #![allow(clippy::bool_assert_comparison)]
+    #![allow(clippy::clone_on_copy)]
+    #![allow(clippy::dbg_macro)]
+    #![allow(clippy::mixed_attributes_style)]
+    #![allow(clippy::print_stderr)]
+    #![allow(clippy::print_stdout)]
+    #![allow(clippy::single_char_pattern)]
+    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unchecked_time_subtraction)]
+    #![allow(clippy::useless_vec)]
+    #![allow(clippy::needless_pass_by_value)]
+    #![allow(clippy::string_slice)] // See arti#2571
+    //! <!-- @@ end test lint list maintained by maint/add_warning @@ -->
+
+    use super::*;
+    use crate::channel::circmap::CircIdRange;
+    use crate::channel::{CellTx, fake_mpsc};
+    use futures::SinkExt as _;
+    use tor_cell::chancell::msg::Padding;
+    use tor_rtcompat::Runtime;
+
+    /// Return the sender of the circuit cells queue, the outbound cells and an empty circuit map.
+    fn setup(rt: impl Runtime) -> (CellTx, OutboundCells, CircMap) {
+        let (tx, rx) = fake_mpsc();
+        let cells =
+            OutboundCells::new(rx, DynTimeProvider::new(rt), &ChannelAccount::new_noop()).unwrap();
+        (tx, cells, CircMap::new(CircIdRange::High))
+    }
+
+    /// Return a padding cell for the given circuit ID. Useful to use just to send cell
+    /// on the queues.
+    fn new_padding_cell(circid: Option<CircId>) -> ChanCellQueueEntry {
+        (AnyChanCell::new(circid, Padding::new().into()), None)
+    }
+
+    /// Return a reactor generated cell.
+    fn new_generated_destroy_cell() -> ReactorGeneratedCell {
+        ReactorGeneratedCell::Destroy(CircId::new(1).unwrap(), DestroyReason::NONE)
+    }
+
+    #[test]
+    fn round_robin() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let (mut cell_tx, mut cells, circs) = setup(rt);
+            for _ in 0..2 {
+                cell_tx.send(new_padding_cell(None)).await.unwrap();
+                cells.enqueue(new_generated_destroy_cell()).unwrap();
+            }
+            #[cfg(feature = "circ-padding")]
+            assert_eq!(cells.approx_count(), 4);
+
+            // At the start, the generated cells are always prioritize before the circuit
+            // cell queue. And then we alternate (RR).
+            for _ in 0..2 {
+                let (cell, _) = cells.next(&circs).await.unwrap();
+                assert!(matches!(cell.msg(), AnyChanMsg::Destroy(_)));
+                let (cell, _) = cells.next(&circs).await.unwrap();
+                assert!(matches!(cell.msg(), AnyChanMsg::Padding(_)));
+            }
+            #[cfg(feature = "circ-padding")]
+            assert_eq!(cells.approx_count(), 0);
+        });
+    }
+
+    #[test]
+    fn drop_dead_circuit() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let (mut tx, mut cells, circs) = setup(rt);
+            // This circuit is not in the map and so expected to be dropped.
+            tx.send(new_padding_cell(CircId::new(7))).await.unwrap();
+            tx.send(new_padding_cell(None)).await.unwrap();
+
+            let (cell, _) = cells.next(&circs).await.unwrap();
+            assert_eq!(cell.circid(), None);
+        });
+    }
+
+    #[test]
+    fn circuit_queue_closed() {
+        tor_rtcompat::test_with_one_runtime!(|rt| async move {
+            let (tx, mut cells, circs) = setup(rt);
+            cells.enqueue(new_generated_destroy_cell()).unwrap();
+            drop(tx);
+
+            // The generated cell is drained first.
+            let (cell, _) = cells.next(&circs).await.unwrap();
+            assert!(matches!(cell.msg(), AnyChanMsg::Destroy(_)));
+            assert!(cells.next(&circs).await.is_none());
+            assert!(cells.next(&circs).await.is_none());
+            assert!(cells.enqueue(new_generated_destroy_cell()).is_err());
+        });
+    }
+}
