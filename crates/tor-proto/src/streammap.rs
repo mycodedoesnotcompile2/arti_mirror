@@ -20,7 +20,7 @@ use std::collections::hash_map;
 use std::num::NonZeroU16;
 use std::pin::Pin;
 use std::task::{Poll, Waker};
-use tor_error::{bad_api_usage, internal};
+use tor_error::bad_api_usage;
 use web_time_compat::Instant;
 
 use rand::RngExt;
@@ -223,38 +223,18 @@ pub(super) struct EndSentStreamEnt {
     pub(super) expiry: Instant,
 }
 
-/// The entry for a stream.
-#[derive(Debug)]
-enum ClosedStreamEnt {
-    /// A stream for which we have received an END cell, but not yet
-    /// had the stream object get dropped.
-    EndReceived,
-    /// A stream for which we have sent an END cell but not yet received an END
-    /// cell.
-    ///
-    /// TODO(arti#264) Can we ever throw this out? Do we really get END cells for
-    /// these?
-    EndSent(EndSentStreamEnt),
-}
-
 /// Mutable reference to a stream entry.
 pub(super) enum StreamEntMut<'a> {
     /// An open stream.
     Open(&'a mut OpenStreamEnt),
-    /// A stream for which we have received an END cell, but not yet
-    /// had the stream object get dropped.
-    EndReceived,
     /// A stream for which we have sent an END cell but not yet received an END
     /// cell.
     EndSent(&'a mut EndSentStreamEnt),
 }
 
-impl<'a> From<&'a mut ClosedStreamEnt> for StreamEntMut<'a> {
-    fn from(value: &'a mut ClosedStreamEnt) -> Self {
-        match value {
-            ClosedStreamEnt::EndReceived => Self::EndReceived,
-            ClosedStreamEnt::EndSent(e) => Self::EndSent(e),
-        }
+impl<'a> From<&'a mut EndSentStreamEnt> for StreamEntMut<'a> {
+    fn from(value: &'a mut EndSentStreamEnt) -> Self {
+        Self::EndSent(value)
     }
 }
 
@@ -285,10 +265,14 @@ pub(crate) struct StreamMap {
     // Invariants:
     // * Keys are disjoint with `closed_streams`.
     open_streams: StreamPollSet<StreamId, Priority, OpenStreamEntStream>,
-    /// Closed streams.
+    /// Streams for which we have sent an END cell but not yet received an END
+    /// cell.
+    ///
+    /// TODO(arti#264) Can we ever throw these out? Do we really get END cells for
+    /// these?
     // Invariants:
     // * Keys are disjoint with `open_streams`.
-    closed_streams: HashMap<StreamId, ClosedStreamEnt>,
+    closed_streams: HashMap<StreamId, EndSentStreamEnt>,
     /// The next StreamId that we should use for a newly allocated
     /// circuit.
     next_stream_id: StreamId,
@@ -411,8 +395,7 @@ impl StreamMap {
     /// Returns true if there was really a stream there.
     pub(super) fn ending_msg_received(&mut self, id: StreamId) -> Result<()> {
         if self.open_streams.remove(&id).is_some() {
-            let prev = self.closed_streams.insert(id, ClosedStreamEnt::EndReceived);
-            debug_assert!(prev.is_none(), "Unexpected duplicate entry for {id}");
+            // Both sides are done with this stream: forget it.
             return Ok(());
         }
         let hash_map::Entry::Occupied(closed_entry) = self.closed_streams.entry(id) else {
@@ -420,24 +403,19 @@ impl StreamMap {
                 "Received END cell on nonexistent stream".into(),
             ));
         };
-        // Progress the stream's state machine accordingly
-        match closed_entry.get() {
-            ClosedStreamEnt::EndReceived => Err(Error::CircProto(
-                "Received two END cells on same stream".into(),
-            )),
-            ClosedStreamEnt::EndSent { .. } => {
-                debug!("Actually got an end cell on a half-closed stream!");
-                // We got an END, and we already sent an END. Great!
-                // we can forget about this stream.
-                closed_entry.remove_entry();
-                Ok(())
-            }
-        }
+        debug!("Actually got an end cell on a half-closed stream!");
+        // We got an END, and we already sent an END. Great!
+        // we can forget about this stream.
+        closed_entry.remove_entry();
+        Ok(())
     }
 
     /// Handle a termination of the stream with `id` from this side of
     /// the circuit. Return true if the stream was open and an END
     /// ought to be sent.
+    ///
+    /// A stream that is not in the map has already been ended by the other
+    /// side so no END is sent.
     pub(super) fn terminate(
         &mut self,
         id: StreamId,
@@ -468,40 +446,34 @@ impl StreamMap {
 
             let prev = self.closed_streams.insert(
                 id,
-                ClosedStreamEnt::EndSent(EndSentStreamEnt {
+                EndSentStreamEnt {
                     half_stream,
                     explicitly_dropped,
                     expiry,
-                }),
+                },
             );
             debug_assert!(prev.is_none(), "Unexpected duplicate entry for {id}");
             return Ok(ShouldSendEnd::Send);
         }
 
         // Progress the stream's state machine accordingly
-        match self
-            .closed_streams
-            .remove(&id)
-            .ok_or_else(|| Error::from(internal!("Somehow we terminated a nonexistent stream?")))?
-        {
-            ClosedStreamEnt::EndReceived => Ok(ShouldSendEnd::DontSend),
-            ClosedStreamEnt::EndSent(EndSentStreamEnt {
-                ref mut explicitly_dropped,
-                ..
-            }) => match (*explicitly_dropped, why) {
-                (false, TR::StreamTargetClosed) => {
-                    *explicitly_dropped = true;
-                    Ok(ShouldSendEnd::DontSend)
-                }
-                (true, TR::StreamTargetClosed) => {
-                    Err(bad_api_usage!("Tried to close an already closed stream.").into())
-                }
-                (_, TR::ExplicitEnd) => Err(bad_api_usage!(
-                    "Tried to end an already closed stream. (explicitly_dropped={:?})",
-                    *explicitly_dropped
-                )
-                .into()),
-            },
+        let Some(EndSentStreamEnt {
+            explicitly_dropped, ..
+        }) = self.closed_streams.remove(&id)
+        else {
+            // The other side already ended this stream.
+            return Ok(ShouldSendEnd::DontSend);
+        };
+        match (explicitly_dropped, why) {
+            (false, TR::StreamTargetClosed) => Ok(ShouldSendEnd::DontSend),
+            (true, TR::StreamTargetClosed) => {
+                Err(bad_api_usage!("Tried to close an already closed stream.").into())
+            }
+            (_, TR::ExplicitEnd) => Err(bad_api_usage!(
+                "Tried to end an already closed stream. (explicitly_dropped={:?})",
+                explicitly_dropped
+            )
+            .into()),
         }
     }
 
@@ -540,10 +512,7 @@ impl StreamMap {
 
     /// Remove all halfstreams that are expired at `now`.
     pub(super) fn remove_expired_halfstreams(&mut self, now: Instant) {
-        self.closed_streams.retain(|_sid, entry| match entry {
-            ClosedStreamEnt::EndReceived => true,
-            ClosedStreamEnt::EndSent(ent) => ent.expiry > now,
-        });
+        self.closed_streams.retain(|_sid, ent| ent.expiry > now);
     }
 }
 
@@ -646,16 +615,16 @@ mod test {
         assert_eq!(map.n_open_streams(), 128);
         assert!(map.ending_msg_received(ids[1]).is_ok());
         assert_eq!(map.n_open_streams(), 127);
-        assert!(matches!(
-            map.get_mut(ids[1]),
-            Some(StreamEntMut::EndReceived)
-        ));
+        assert!(map.get_mut(ids[1]).is_none());
         assert!(map.ending_msg_received(ids[1]).is_err());
 
         // Test terminate
         use TerminateReason as TR;
         let expiry = Instant::get(); // dummy value, unused outside of the reactor
-        assert!(map.terminate(nonesuch_id, TR::ExplicitEnd, expiry).is_err());
+        assert_eq!(
+            map.terminate(nonesuch_id, TR::ExplicitEnd, expiry).unwrap(),
+            ShouldSendEnd::DontSend
+        );
         assert_eq!(map.n_open_streams(), 127);
         assert_eq!(
             map.terminate(ids[2], TR::ExplicitEnd, expiry).unwrap(),
