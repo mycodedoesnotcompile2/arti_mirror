@@ -266,11 +266,9 @@ impl<R: Runtime, D: DecryptingReactorInner> DecryptingReactor<R, D> {
     async fn run_once(&mut self) -> StdResult<(), ReactorError> {
         let outbound_chan_ready = self.inner.outbound_chan_ready();
 
-        let inbound_chan_rx_fut = async {
-            // Avoid reading from the inbound_chan_rx Tor Channel if the outgoing sink is blocked
-            outbound_chan_ready.await?;
-            Ok(self.inbound_chan_rx.next().await)
-        };
+        // Avoid reading from the inbound_chan_rx if the outgoing sink is blocked
+        // (backpressure). This notices the channel going away or a received DESTROY.
+        let inbound_chan_rx_fut = self.inbound_chan_rx.next_when(outbound_chan_ready);
 
         select_biased! {
             res = self.command_rx.next().fuse() => {

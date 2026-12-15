@@ -6,10 +6,11 @@
 //! because the receiving end can be either a client or a relay circuit reactor.
 //! The reactor itself will convert into its restricted message set.
 
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::{self, Context, Poll};
 
-use futures::{FutureExt as _, SinkExt as _, Stream, StreamExt as _};
+use futures::future::FusedFuture as _;
+use futures::{FutureExt as _, SinkExt as _, Stream, StreamExt as _, select_biased};
 use oneshot_fused_workaround as oneshot;
 use tor_async_utils::{SinkTrySend as _, SinkTrySendError as _};
 use tor_basic_utils::assert_val_impl_trait;
@@ -122,6 +123,59 @@ pub(crate) fn channel(
     }));
 
     (sender, receiver)
+}
+
+impl CircuitRxReceiver {
+    /// Return the next message when the the given `ready` future completes.
+    ///
+    /// This is useful because in order to honor backpressure, we need to wait on the
+    /// write side to be ready before we read a cell to relay it.
+    ///
+    /// When `ready` is pending, we can still receive a `DESTROY` or a dropped
+    /// [`CircuitRxSender`] which needs to end this receiver and discard any remaining
+    /// cells. In that case, if a `DESTROY` was received, it is returned to the caller
+    /// and this receiver will be considered closed.
+    ///
+    /// An error from `ready` is returned untouched.
+    pub(crate) async fn next_when<E>(
+        &mut self,
+        ready: impl Future<Output = Result<(), E>>,
+    ) -> Result<Option<AnyChanMsg>, E> {
+        {
+            let mut ready = pin!(ready.fuse());
+            let mut wait_on_destroy = pin!(self.wait_on_destroy().fuse());
+
+            select_biased! {
+                r = ready => r?,
+                d = wait_on_destroy => return Ok(d.map(AnyChanMsg::Destroy)),
+            }
+        }
+        // Note: even though the `select_biased!` above polls `ready` first, a pending
+        // `DESTROY` is still prioritized because `next()` will yield it first.
+        Ok(self.next().await)
+    }
+
+    /// Wait for a `DESTROY` from the sending side and once we return, close this stream
+    /// by setting its inner object to `None` as in honoring the destroy.
+    ///
+    /// Returns the `DESTROY` or `None` if the [`CircuitRxSender`] was dropped. Note that
+    /// any cells still queued are discarded.
+    async fn wait_on_destroy(&mut self) -> Option<Destroy> {
+        // Without an inner, it means the circuit is gone so no need to wait anymore.
+        let inner = self.0.as_mut()?;
+
+        // If `destroy_rx` is terminated, it means the circuit is long gone. We can't
+        // poll on `destroy_rx` here because it is `Fuse` meaning it will yield back
+        // `Poll::Pending` through eternity if it is completed (blocking).
+        let destroy = if inner.destroy_rx.is_terminated() {
+            None
+        } else {
+            (&mut inner.destroy_rx).await.ok()
+        };
+
+        self.0 = None;
+        destroy
+    }
 }
 
 impl Stream for CircuitRxReceiver {
