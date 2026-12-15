@@ -129,6 +129,7 @@ cfg_if::cfg_if! {
 
 use std::ffi::OsString;
 use std::fmt::Write;
+use std::process::ExitCode;
 
 semipublic_use! {
     use cfg::{
@@ -457,8 +458,80 @@ where
     ))
 }
 
+/// Describes what happened when we tried to execute the user's command.
+enum CommandExecutionResult {
+    /// The command requested by the user was executed.
+    Executed,
+    /// The command requested by the user was not found and could not be executed.
+    NotFound,
+}
+
+/// This step of the main function is executing the user's command once arguments are parsed and config is built.
+fn execute_user_command(
+    runtime: impl ToplevelRuntime,
+    matches: &ArgMatches,
+    cfg_sources: ConfigurationSources,
+    loaded_cfg_tree: ConfigurationTree,
+    config: ArtiConfig,
+    client_config: TorClientConfig,
+) -> Result<CommandExecutionResult> {
+    #[cfg(feature = "harden")]
+    if !config.application().permit_debugging {
+        if let Err(e) = tor_bin_common::process::harden::enable_process_hardening() {
+            error!(
+                "Encountered a problem while enabling hardening. To disable this feature, set application.permit_debugging to true."
+            );
+            return Err(e.into());
+        }
+    }
+
+    // Check for the "proxy" subcommand.
+    if let Some(proxy_matches) = matches.subcommand_matches("proxy") {
+        return subcommands::proxy::run(
+            runtime,
+            proxy_matches,
+            cfg_sources,
+            loaded_cfg_tree,
+            config,
+            client_config,
+        )
+        .map(|_| CommandExecutionResult::Executed);
+    }
+
+    // Check for the optional "keys" and "keys-raw" subcommand.
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "onion-service-cli-extra")] {
+            if let Some(keys_matches) = matches.subcommand_matches("keys") {
+                return subcommands::keys::run(runtime, keys_matches, &config, &client_config).map(|_| CommandExecutionResult::Executed);
+            } else if let Some(raw_matches) = matches.subcommand_matches("keys-raw") {
+                return subcommands::raw::run(runtime, raw_matches, &client_config).map(|_| CommandExecutionResult::Executed);
+            }
+        }
+    }
+
+    // Check for the optional "hss" subcommand.
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "onion-service-service")] {
+            if let Some(hss_matches) = matches.subcommand_matches("hss") {
+                return subcommands::hss::run(runtime, hss_matches, &config, &client_config).map(|_| CommandExecutionResult::Executed);
+            }
+        }
+    }
+
+    // Check for the optional "hsc" subcommand.
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "hsc")] {
+            if let Some(hsc_matches) = matches.subcommand_matches("hsc") {
+                return subcommands::hsc::run(runtime, hsc_matches, &client_config).map(|_| CommandExecutionResult::Executed);
+            }
+        }
+    }
+
+    Ok(CommandExecutionResult::NotFound)
+}
+
 /// Inner function, to handle a set of CLI arguments and return a single
-/// `Result<()>` for convenient handling.
+/// `Result<ExitCode>` for convenient handling.
 ///
 /// # ⚠️ Warning! ⚠️
 ///
@@ -471,7 +544,7 @@ where
 /// Currently, might panic if wrong arguments are specified.
 #[cfg_attr(feature = "experimental-api", visibility::make(pub))]
 #[instrument(skip_all, level = "trace")]
-fn main_main<I, T>(cli_args: I) -> (Option<LogGuards>, Result<()>)
+fn main_main<I, T>(cli_args: I) -> (Option<LogGuards>, Result<ExitCode>)
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -492,65 +565,30 @@ where
         Err(e) => return (None, Err(e)),
     };
 
-    if !config.application().allow_running_as_root {
-        process::exit_if_root();
-    }
-
-    #[cfg(feature = "harden")]
-    if !config.application().permit_debugging {
-        if let Err(e) = tor_bin_common::process::harden::enable_process_hardening() {
-            error!(
-                "Encountered a problem while enabling hardening. To disable this feature, set application.permit_debugging to true."
-            );
-            return (log_guards, Err(e.into()));
-        }
-    }
-
-    // Check for the "proxy" subcommand.
-    if let Some(proxy_matches) = matches.subcommand_matches("proxy") {
-        return (
-            log_guards,
-            subcommands::proxy::run(
-                runtime,
-                proxy_matches,
-                cfg_sources,
-                loaded_cfg_tree,
-                config,
-                client_config,
-            ),
+    if !config.application().allow_running_as_root && process::running_as_root() {
+        error!(
+            "You are running Arti as root. You don't need to, and \
+             you probably shouldn't. \
+             To run as root anyway, set application.allow_running_as_root."
         );
+        return (log_guards, Ok(ExitCode::FAILURE));
     }
 
-    // Check for the optional "keys" and "keys-raw" subcommand.
-    cfg_if::cfg_if! {
-        if #[cfg(feature = "onion-service-cli-extra")] {
-            if let Some(keys_matches) = matches.subcommand_matches("keys") {
-                return (log_guards, subcommands::keys::run(runtime, keys_matches, &config, &client_config));
-            } else if let Some(raw_matches) = matches.subcommand_matches("keys-raw") {
-                return (log_guards, subcommands::raw::run(runtime, raw_matches, &client_config));
-            }
+    match execute_user_command(
+        runtime,
+        &matches,
+        cfg_sources,
+        loaded_cfg_tree,
+        config,
+        client_config,
+    ) {
+        Ok(CommandExecutionResult::Executed) => (log_guards, Ok(ExitCode::SUCCESS)),
+        Ok(CommandExecutionResult::NotFound) => {
+            error!("Subcommand added to clap subcommand list, but not yet implemented");
+            (log_guards, Ok(ExitCode::FAILURE))
         }
+        Err(e) => (log_guards, Err(e)),
     }
-
-    // Check for the optional "hss" subcommand.
-    cfg_if::cfg_if! {
-        if #[cfg(feature = "onion-service-service")] {
-            if let Some(hss_matches) = matches.subcommand_matches("hss") {
-                return (log_guards, subcommands::hss::run(runtime, hss_matches, &config, &client_config));
-            }
-        }
-    }
-
-    // Check for the optional "hsc" subcommand.
-    cfg_if::cfg_if! {
-        if #[cfg(feature = "hsc")] {
-            if let Some(hsc_matches) = matches.subcommand_matches("hsc") {
-                return (log_guards, subcommands::hsc::run(runtime, hsc_matches, &client_config));
-            }
-        }
-    }
-
-    panic!("Subcommand added to clap subcommand list, but not yet implemented");
 }
 
 /// Main program, callable directly from a binary crate's `main`
@@ -578,9 +616,9 @@ where
 /// crate, it would be better for all of us if you had a stable interface to that
 /// function. Please reach out to the Arti developers, so we can work together
 /// to get you the stable API you need.
-pub fn main() {
+pub fn main() -> ExitCode {
     match main_main(std::env::args_os()) {
-        (_, Ok(())) => {}
+        (_log_guards, Ok(exit_code)) => exit_code,
         (log_guards, Err(e)) => {
             use arti_client::HintableError;
             if let Some(hint) = e.hint() {
@@ -591,8 +629,21 @@ pub fn main() {
             }
 
             match e.downcast_ref::<clap::Error>() {
-                Some(clap_err) => clap_err.exit(),
-                None => with_safe_logging_suppressed(|| tor_error::report_and_exit(e)),
+                Some(clap_err) => {
+                    let _ = clap_err.print();
+                    match clap_err.exit_code() {
+                        0 => ExitCode::SUCCESS,
+                        2 => ExitCode::from(2),
+                        unexpected => {
+                            error!("Received an unexpected exit code {}", unexpected);
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                None => {
+                    with_safe_logging_suppressed(|| tor_error::report(e));
+                    ExitCode::from(127)
+                }
             }
         }
     }

@@ -53,6 +53,8 @@
 // TODO: add to the list maintained by maint/add_warning once it's available on all crates
 #![warn(unnameable_types)]
 
-fn main() {
-    arti::main();
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    arti::main()
 }
