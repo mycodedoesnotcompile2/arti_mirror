@@ -611,6 +611,7 @@ impl Channel {
             .new_mq(dyn_time.clone(), memquota.as_raw_account())?;
         #[cfg(feature = "circ-padding")]
         let (cell_tx, cell_rx) = counting_streams::channel(cell_tx, cell_rx);
+        let outbound_cells = reactor::queue::OutboundCells::new(cell_rx, dyn_time, &memquota)?;
         let unused_since = AtomicOptTimestamp::new();
         unused_since.update();
 
@@ -680,7 +681,7 @@ impl Channel {
         let reactor = Reactor {
             runtime,
             control: control_rx,
-            cells: cell_rx,
+            cells: outbound_cells,
             reactor_closed_tx,
             input: futures::StreamExt::fuse(stream),
             output: sink,

@@ -8,16 +8,16 @@ use futures::{SinkExt as _, StreamExt as _};
 use safelog::MaybeSensitive;
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
-use tor_cell::chancell::AnyChanCell;
+use tor_cell::chancell::{AnyChanCell, CircId};
 use tor_key_forge::Keygen as _;
 use tor_linkspec::{
     HasRelayIds as _, OwnedChanTarget, OwnedCircTarget, OwnedCircTargetBuilder, RelayIds,
     RelayIdsBuilder,
 };
-use tor_rtcompat::{NoOpStreamOpsHandle, Runtime, SpawnExt as _};
+use tor_rtcompat::{DynTimeProvider, NoOpStreamOpsHandle, Runtime, SpawnExt as _};
 
 use crate::ClockSkew;
-use crate::channel::circmap::CircIdRange;
+use crate::channel::circmap::{CircEnt, CircIdRange};
 use crate::channel::reactor::test::new_reactor;
 use crate::channel::{
     BoxedChannelSink, BoxedChannelStream, Canonicity, Channel, ChannelMode, Reactor, UniqId,
@@ -292,12 +292,44 @@ impl DummyChan {
     /// Create a dummy channel, and spawn a task for its reactor.
     pub(crate) fn run<R: Runtime>(rt: &R, mode: ChannelMode) -> DummyChan {
         let (channel, chan_reactor, rx, tx) = new_reactor(rt.clone(), mode);
+        Self::spawn_reactor(rt, chan_reactor);
+
+        DummyChan { tx, rx, channel }
+    }
+
+    /// Like [`DummyChan::run`] but with an open circuit entry for [`DummyChan::circid`].
+    ///
+    /// This is for tests that build their circuit by hand instead of asking the channel
+    /// for it. The channel reactor drops cells of a circuit it doesn't know.
+    pub(crate) fn run_with_origin_circ<R: Runtime>(rt: &R, mode: ChannelMode) -> DummyChan {
+        let (channel, mut chan_reactor, rx, tx) = new_reactor(rt.clone(), mode);
+        // Re-use a bit some helpers from the circuit sub-module.
+        let (cell_sender, _) = crate::circuit::test::fake_mpsc(64);
+        let (padding_ctrl, _) =
+            crate::client::circuit::padding::new_padding(DynTimeProvider::new(rt.clone()));
+        chan_reactor.circs.put_unchecked(
+            Self::circid(),
+            CircEnt::OpenOrigin {
+                cell_sender,
+                padding_ctrl,
+            },
+        );
+        Self::spawn_reactor(rt, chan_reactor);
+
+        DummyChan { tx, rx, channel }
+    }
+
+    /// Spawn a task for the channel reactor.
+    fn spawn_reactor<R: Runtime>(rt: &R, chan_reactor: Reactor<R>) {
         rt.spawn(async {
             let _ignore = chan_reactor.run().await;
         })
         .unwrap();
+    }
 
-        DummyChan { tx, rx, channel }
+    /// The circuit ID that [`DummyChan::run_with_origin_circ`] puts in the circuit map.
+    pub(crate) fn circid() -> CircId {
+        CircId::new(128).unwrap()
     }
 }
 
