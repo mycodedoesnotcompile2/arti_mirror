@@ -670,7 +670,7 @@ impl<R: Runtime> Reactor<R> {
         };
 
         match ent {
-            CircEnt::OpenOrigin { cell_sender: s, .. } => {
+            CircEnt::OpenBackward { cell_sender: s, .. } => {
                 // There's an open circuit; we can give it the RELAY cell.
                 if let Err(e) = s.deliver(msg).await {
                     if matches!(e, crate::circuit::circ_sender::SendError::Full) {
@@ -683,7 +683,7 @@ impl<R: Runtime> Reactor<R> {
                 Ok(())
             }
             #[cfg(feature = "relay")]
-            CircEnt::OpenRelay { cell_sender: s, .. } => {
+            CircEnt::OpenForward { cell_sender: s, .. } => {
                 // There's an open circuit; we can give it the RELAY cell.
                 if let Err(e) = s.deliver(msg).await {
                     if matches!(e, crate::circuit::circ_sender::SendError::Full) {
@@ -893,13 +893,13 @@ impl<R: Runtime> Reactor<R> {
                 Ok(())
             }
             // It's an open origin circuit: tell it that it got a DESTROY cell.
-            Some(CircEnt::OpenOrigin { cell_sender, .. }) => {
+            Some(CircEnt::OpenBackward { cell_sender, .. }) => {
                 trace!(channel_id = %self, "Passing destroy to open origin circuit {}", circid);
                 send_destroy(cell_sender, self.unique_id, circid, msg).await
             }
             // It's an open relay circuit: tell it that it got a DESTROY cell.
             #[cfg(feature = "relay")]
-            Some(CircEnt::OpenRelay { cell_sender, .. }) => {
+            Some(CircEnt::OpenForward { cell_sender, .. }) => {
                 trace!(channel_id = %self, "Passing destroy to open relay circuit {}", circid);
                 send_destroy(cell_sender, self.unique_id, circid, msg).await
             }
@@ -1277,7 +1277,7 @@ pub(crate) mod test {
                 let (snd3, rcv3) = fake_mpsc(64);
                 reactor.circs.put_unchecked(
                     CircId::new(13).unwrap(),
-                    CircEnt::OpenOrigin {
+                    CircEnt::OpenBackward {
                         cell_sender: snd3,
                         padding_ctrl,
                     },
@@ -1343,7 +1343,7 @@ pub(crate) mod test {
                 let (snd3, rcv3) = fake_mpsc(64);
                 reactor.circs.put_unchecked(
                     CircId::new(13).unwrap(),
-                    CircEnt::OpenOrigin {
+                    CircEnt::OpenBackward {
                         cell_sender: snd3,
                         padding_ctrl: padding_ctrl.clone(),
                     },
