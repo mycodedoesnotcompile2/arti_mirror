@@ -329,10 +329,8 @@ name = "arti-client"
 version = "0.49.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "cfg-if",
  "derive-deftly",
- "derive_builder_fork_arti",
  "derive_more",
  "dyn-clone",
  "educe",
@@ -340,9 +338,7 @@ dependencies = [
  "futures",
  "hostname-validator",
  "humantime",
- "humantime-serde",
  "libc",
- "once_cell",
  "postage",
  "rand 0.10.4",
  "safelog",
