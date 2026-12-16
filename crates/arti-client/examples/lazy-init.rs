@@ -37,7 +37,9 @@ pub fn get_tor_client() -> Result<Arc<TorClient<PreferredRuntime>>> {
         return Ok(client.clone());
     }
 
-    let _init_guard = TOR_CLIENT_INIT.lock().unwrap_or_else(PoisonError::into_inner);
+    let _init_guard = TOR_CLIENT_INIT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if let Some(client) = TOR_CLIENT.get() {
         return Ok(client.clone());
     }
