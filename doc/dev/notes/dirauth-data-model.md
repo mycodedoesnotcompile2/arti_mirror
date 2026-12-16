@@ -21,9 +21,11 @@
    |                      |--- X auth -- [do they have it?]
    |                      |
    |                      ?
-   |---------------? routerdesc
+   |---------------* routerdesc
    |                 [verified, parseable, reasonably timely, routerdesc document]
-   |                 [we retain only the most recent by `published`]
+   |                 [retain: the most recent seen (by `published`)]
+   |                 [retain: mentioned in most recent consensus doc with our signature]
+   |                 [retain: mentioned in our vote for the next period]
    |
    |---------------? uptime stats
    |                 [from stability scanner]
@@ -164,7 +166,6 @@ CREATE TABLE routerdesc (
     docid
     published              Timestamp
     -- Validly signed and timely.
-    -- We only retain the most recent for any router.
     -- We only download these.
 )
 CREATE TABLE routerdesc_peerstatus (
