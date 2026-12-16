@@ -894,13 +894,13 @@ impl<R: Runtime> Reactor<R> {
             }
             // It's an open origin circuit: tell it that it got a DESTROY cell.
             Some(CircEnt::OpenBackward { cell_sender, .. }) => {
-                trace!(channel_id = %self, "Passing destroy to open origin circuit {}", circid);
+                trace!(channel_id = %self, "Passing destroy to open backward circuit {}", circid);
                 send_destroy(cell_sender, self.unique_id, circid, msg).await
             }
             // It's an open relay circuit: tell it that it got a DESTROY cell.
             #[cfg(feature = "relay")]
             Some(CircEnt::OpenForward { cell_sender, .. }) => {
-                trace!(channel_id = %self, "Passing destroy to open relay circuit {}", circid);
+                trace!(channel_id = %self, "Passing destroy to open forward circuit {}", circid);
                 send_destroy(cell_sender, self.unique_id, circid, msg).await
             }
             // Got a DESTROY cell for a circuit we don't have.
