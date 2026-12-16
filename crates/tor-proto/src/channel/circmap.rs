@@ -93,9 +93,12 @@ pub(super) enum CircEnt {
         padding_ctrl: PaddingController,
     },
 
-    /// An origin circuit (a circuit which originated here)
-    /// that is open and can be given relay cells.
-    OpenOrigin {
+    /// A circuit that is open and can be given relay cells,
+    /// and is in the backward direction relative to this channel.
+    ///
+    /// For example given channel B-C at relay B in circuit A -> B -> C,
+    /// this circuit object would be in the backward direction relative to channel B-C.
+    OpenBackward {
         /// A sink which should receive all the relay cells for this circuit
         /// from this channel
         cell_sender: CircuitRxSender,
@@ -103,10 +106,16 @@ pub(super) enum CircEnt {
         padding_ctrl: PaddingController,
     },
 
-    /// A relay circuit (a circuit in which we are a hop on the path)
-    /// that is open and can be given relay cells.
+    /// A circuit that is open and can be given relay cells,
+    /// and is in the forward direction relative to this channel.
+    ///
+    /// For example given channel A-B at relay B in circuit A -> B -> C,
+    /// this circuit object would be in the forward direction relative to channel A-B.
+    //
+    // TODO(relay): We should consider removing this variant, renaming `OpenBackward` to `Open`,
+    // and adding `_circ: Option<Arc<RelayCirc>>` to cover both cases.
     #[cfg(feature = "relay")]
-    OpenRelay {
+    OpenForward {
         /// A handle to the circuit.
         /// TODO(relay): We need to store the `Arc<RelayCirc>` somewhere
         /// and currently this seems like the best place to store it.
@@ -188,7 +197,7 @@ impl CircMap {
             return Err(DestroyReason::NONE);
         }
 
-        let circ_ent = CircEnt::OpenRelay {
+        let circ_ent = CircEnt::OpenForward {
             _circ: circ,
             cell_sender: sink,
             padding_ctrl,
@@ -226,9 +235,9 @@ impl CircMap {
     pub(super) fn note_cell_flushed(&mut self, id: CircId, info: QueuedCellPaddingInfo) {
         let padding_ctrl = match self.m.get(&id) {
             Some(CircEnt::Opening { padding_ctrl, .. }) => padding_ctrl,
-            Some(CircEnt::OpenOrigin { padding_ctrl, .. }) => padding_ctrl,
+            Some(CircEnt::OpenBackward { padding_ctrl, .. }) => padding_ctrl,
             #[cfg(feature = "relay")]
-            Some(CircEnt::OpenRelay { padding_ctrl, .. }) => padding_ctrl,
+            Some(CircEnt::OpenForward { padding_ctrl, .. }) => padding_ctrl,
             None => return,
         };
         padding_ctrl.flushed_relay_cell(info);
@@ -257,7 +266,7 @@ impl CircMap {
             {
                 self.m.insert(
                     id,
-                    CircEnt::OpenOrigin {
+                    CircEnt::OpenBackward {
                         cell_sender: sink,
                         padding_ctrl,
                     },
@@ -364,7 +373,7 @@ mod test {
             assert!(adv.is_some());
             assert!(matches!(
                 *map_high.get_mut(ids_high[0]).unwrap(),
-                CircEnt::OpenOrigin { .. }
+                CircEnt::OpenBackward { .. }
             ));
 
             // Can't double-advance.
