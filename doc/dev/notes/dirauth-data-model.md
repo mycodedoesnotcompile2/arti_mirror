@@ -1,4 +1,4 @@
-# dirauth auth part - data model
+# dirauth voter part - data model
 
 ## Entity relationship diagram
 
