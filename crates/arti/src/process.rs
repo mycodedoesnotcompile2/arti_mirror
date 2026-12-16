@@ -9,21 +9,53 @@ use crate::ArtiConfig;
 /// Since we're going to be used as a proxy, we're likely to need a
 /// _lot_ of simultaneous sockets.
 ///
+/// Any errors are logged and ignored.
+///
 /// # Limitations
 ///
 /// This doesn't actually do anything on windows.
 #[cfg_attr(feature = "experimental-api", visibility::make(pub))]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn use_max_file_limit(config: &ArtiConfig) {
-    // TODO: This logs "Increased process file limit" even on unsupported platforms.
-    // https://gitlab.torproject.org/tpo/core/arti/-/work_items/2929
     // TODO: This "raise max file limit" behaviour doesn't match the description of
     // `system.max_files`.
     // https://gitlab.torproject.org/tpo/core/arti/-/work_items/2930
-    match tor_bin_common::process::file_limit::raise_max(config.system.max_files) {
-        Ok(n) => tracing::debug!("Increased process file limit to {}", n),
-        Err(e) => tor_error::warn_report!(e, "Error while increasing file limit"),
+
+    cfg_if::cfg_if! {
+        if #[cfg(unix)] {
+            if let Err(e) = use_max_file_limit_unix(config.system.max_files) {
+                tor_error::warn_report!(e, "Error while increasing file limit");
+            }
+        } else {
+            tracing::debug!("Changing the file limit is not supported on this platform");
+        }
     }
+}
+
+/// A unix-specific implementation of [`use_max_file_limit()`].
+#[cfg(unix)]
+fn use_max_file_limit_unix(requested: u64) -> std::io::Result<()> {
+    use rlimit::Resource;
+
+    let (soft_lim, hard_lim) = Resource::NOFILE.get()?;
+
+    // If the limit is higher than requested, nothing to do.
+    if requested <= soft_lim {
+        tracing::debug!("Process file limit of {soft_lim} was already large enough");
+        return Ok(());
+    }
+
+    if requested <= hard_lim {
+        Resource::NOFILE.set(requested, hard_lim)?;
+        tracing::debug!("Process file limit increased to {requested}");
+    } else {
+        // We can't set the soft limit higher than the hard limit.
+        Resource::NOFILE.set(hard_lim, hard_lim)?;
+        tracing::debug!("Requested file limit {requested} was larger than the hard limit, \
+                         so increased only to {hard_lim}");
+    }
+
+    Ok(())
 }
 
 /// Check that we are not running as "root".
