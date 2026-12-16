@@ -67,8 +67,14 @@ pub struct DosParams {
     burst_per_sec: Option<BoundedInt32<0, { i32::MAX }>>,
 }
 
+/// The type used for a validated `rate_per_sec`/`burst_per_sec` parameter.
+type DosParamValue = BoundedInt32<0, { i32::MAX }>;
+
 impl DosParams {
     /// Create a new establish intro DoS extension.
+    ///
+    /// Returns an error if a parameter is out of range, or if `burst_per_sec`
+    /// is smaller than `rate_per_sec` (see [`DosParams::rate_burst_consistent`]).
     pub fn new(rate_per_sec: Option<i32>, burst_per_sec: Option<i32>) -> crate::Result<Self> {
         let normalize = |supplied: Option<i32>| -> crate::Result<_> {
             supplied
@@ -81,10 +87,32 @@ impl DosParams {
                 })
                 .transpose()
         };
+        let rate_per_sec = normalize(rate_per_sec)?;
+        let burst_per_sec = normalize(burst_per_sec)?;
+        if !Self::rate_burst_consistent(rate_per_sec, burst_per_sec) {
+            return Err(crate::err::Error::CantEncode(
+                "EST_INTRO_DOS_EXT burst_per_sec must not be smaller than rate_per_sec.",
+            ));
+        }
         Ok(Self {
-            rate_per_sec: normalize(rate_per_sec)?,
-            burst_per_sec: normalize(burst_per_sec)?,
+            rate_per_sec,
+            burst_per_sec,
         })
+    }
+
+    /// Return true unless the parameters are mutually inconsistent.
+    ///
+    /// Per the EST_INTRO_DOS_EXT specification, the burst MUST NOT be smaller
+    /// than the rate; otherwise the parameters are invalid.  If either value is
+    /// absent there is nothing to compare, so the parameters are consistent.
+    fn rate_burst_consistent(
+        rate_per_sec: Option<DosParamValue>,
+        burst_per_sec: Option<DosParamValue>,
+    ) -> bool {
+        match (rate_per_sec, burst_per_sec) {
+            (Some(rate), Some(burst)) => burst.get() >= rate.get(),
+            _ => true,
+        }
     }
 }
 
@@ -94,21 +122,61 @@ impl Ext for DosParams {
         EstIntroExtType::DOS_PARAMS
     }
     fn take_body_from(b: &mut Reader<'_>) -> Result<Self> {
-        let n_prams = b.take_u8()?;
+        // The parsing here is deliberately strict: an introduction point that
+        // cannot make sense of these DoS parameters should drop the cell rather
+        // than silently apply a partial or default rate-limit (see
+        // tpo/core/arti#558 and torspec!88).  We therefore reject out-of-range
+        // values, repeated parameters, unrecognized parameter types, and a
+        // burst smaller than the rate, rather than ignoring them.
+        //
+        // We do *not* enforce the ordering of the parameters: the spec makes
+        // increasing-TYPE order a SHOULD for the sender only.
+        let n_params = b.take_u8()?;
         let mut rate_per_sec = None;
         let mut burst_per_sec = None;
-        for _i in 0..n_prams {
-            let param_to_store = match b.take_u8()?.into() {
-                EstIntroExtDosParamType::DOS_INTRODUCE2_RATE_PER_SEC => Some(&mut rate_per_sec),
-                EstIntroExtDosParamType::DOS_INTRODUCE2_BURST_PER_SEC => Some(&mut burst_per_sec),
-                _ => None,
-            };
-            if let Some(param) = param_to_store {
-                if let Ok(rate) = i32::try_from(b.take_u64()?) {
-                    *param = BoundedInt32::checked_new(rate).ok();
+        for _ in 0..n_params {
+            let param_type = b.take_u8()?.into();
+            // Always consume the value, so the reader stays in sync with the
+            // wire format regardless of whether we go on to reject the cell.
+            let raw_value = b.take_u64()?;
+
+            // Reject an out-of-range value instead of discarding it and
+            // falling back to the consensus default.
+            let value: DosParamValue = i32::try_from(raw_value)
+                .ok()
+                .and_then(|v| BoundedInt32::checked_new(v).ok())
+                .ok_or_else(|| {
+                    tor_bytes::Error::InvalidMessage(
+                        "EST_INTRO_DOS_EXT parameter value out of range.".into(),
+                    )
+                })?;
+
+            let slot = match param_type {
+                EstIntroExtDosParamType::DOS_INTRODUCE2_RATE_PER_SEC => &mut rate_per_sec,
+                EstIntroExtDosParamType::DOS_INTRODUCE2_BURST_PER_SEC => &mut burst_per_sec,
+                _ => {
+                    return Err(tor_bytes::Error::InvalidMessage(
+                        "unrecognized EST_INTRO_DOS_EXT parameter type.".into(),
+                    ));
                 }
+            };
+
+            // Reject a repeated parameter type instead of taking the last one.
+            if slot.is_some() {
+                return Err(tor_bytes::Error::InvalidMessage(
+                    "duplicate EST_INTRO_DOS_EXT parameter type.".into(),
+                ));
             }
+            *slot = Some(value);
         }
+
+        // Reject mutually inconsistent parameters (burst smaller than rate).
+        if !Self::rate_burst_consistent(rate_per_sec, burst_per_sec) {
+            return Err(tor_bytes::Error::InvalidMessage(
+                "EST_INTRO_DOS_EXT burst_per_sec must not be smaller than rate_per_sec.".into(),
+            ));
+        }
+
         Ok(Self {
             rate_per_sec,
             burst_per_sec,
@@ -401,4 +469,149 @@ pub enum EstablishIntroSigError {
     /// The authentication information on an EstablishIntro message was incorrect.
     #[error("Invalid signature or MAC on ESTABLISH_INTRO message.")]
     Invalid,
+}
+
+#[cfg(test)]
+mod test {
+    // @@ begin test lint list maintained by maint/add_warning @@
+    #![allow(clippy::bool_assert_comparison)]
+    #![allow(clippy::clone_on_copy)]
+    #![allow(clippy::dbg_macro)]
+    #![allow(clippy::mixed_attributes_style)]
+    #![allow(clippy::print_stderr)]
+    #![allow(clippy::print_stdout)]
+    #![allow(clippy::single_char_pattern)]
+    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unchecked_time_subtraction)]
+    #![allow(clippy::useless_vec)]
+    #![allow(clippy::needless_pass_by_value)]
+    #![allow(clippy::string_slice)] // See arti#2571
+    //! <!-- @@ end test lint list maintained by maint/add_warning @@ -->
+    use super::*;
+    use tor_bytes::Reader;
+
+    /// Build the body (the bytes after EXT_FIELD_LEN) of an EST_INTRO_DOS_EXT
+    /// extension from a list of `(PARAM_TYPE, PARAM_VALUE)` pairs.
+    fn dos_body(params: &[(u8, u64)]) -> Vec<u8> {
+        let mut v = vec![u8::try_from(params.len()).unwrap()];
+        for (ty, value) in params {
+            v.push(*ty);
+            v.extend_from_slice(&value.to_be_bytes());
+        }
+        v
+    }
+
+    /// Parse an EST_INTRO_DOS_EXT body built from `params`.
+    fn parse_dos(params: &[(u8, u64)]) -> Result<DosParams> {
+        let body = dos_body(params);
+        let mut r = Reader::from_slice_for_test(&body[..]);
+        DosParams::take_body_from(&mut r)
+    }
+
+    const RATE: u8 = 1;
+    const BURST: u8 = 2;
+
+    #[test]
+    fn param_type_codes() {
+        // Guard the literals used throughout these tests against a change to
+        // the wire-format parameter type codes.
+        assert_eq!(
+            RATE,
+            EstIntroExtDosParamType::DOS_INTRODUCE2_RATE_PER_SEC.get()
+        );
+        assert_eq!(
+            BURST,
+            EstIntroExtDosParamType::DOS_INTRODUCE2_BURST_PER_SEC.get()
+        );
+    }
+
+    #[test]
+    fn parse_valid() {
+        // Both parameters, rate < burst.
+        assert_eq!(
+            parse_dos(&[(RATE, 10), (BURST, 20)]).unwrap(),
+            DosParams::new(Some(10), Some(20)).unwrap(),
+        );
+        // Rate only, burst only, and neither.
+        assert_eq!(
+            parse_dos(&[(RATE, 10)]).unwrap(),
+            DosParams::new(Some(10), None).unwrap(),
+        );
+        assert_eq!(
+            parse_dos(&[(BURST, 5)]).unwrap(),
+            DosParams::new(None, Some(5)).unwrap(),
+        );
+        assert_eq!(parse_dos(&[]).unwrap(), DosParams::new(None, None).unwrap(),);
+        // rate == burst is allowed (burst "not smaller than" rate).
+        assert_eq!(
+            parse_dos(&[(RATE, 10), (BURST, 10)]).unwrap(),
+            DosParams::new(Some(10), Some(10)).unwrap(),
+        );
+        // The maximum in-range value (i32::MAX) is accepted.
+        let max = i32::MAX as u64;
+        assert_eq!(
+            parse_dos(&[(RATE, max), (BURST, max)]).unwrap(),
+            DosParams::new(Some(i32::MAX), Some(i32::MAX)).unwrap(),
+        );
+    }
+
+    #[test]
+    fn parse_ordering_not_enforced() {
+        // The spec makes increasing-TYPE order a SHOULD for the sender only;
+        // the receiver must still accept BURST before RATE (torspec!88, and
+        // point 4 of tpo/core/arti#558, is deliberately left unchanged).
+        assert_eq!(
+            parse_dos(&[(BURST, 20), (RATE, 10)]).unwrap(),
+            DosParams::new(Some(10), Some(20)).unwrap(),
+        );
+    }
+
+    #[test]
+    fn parse_rejects_burst_below_rate() {
+        assert!(parse_dos(&[(RATE, 20), (BURST, 10)]).is_err());
+        // Order of appearance must not matter for this check.
+        assert!(parse_dos(&[(BURST, 10), (RATE, 20)]).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_param() {
+        assert!(parse_dos(&[(RATE, 10), (RATE, 20)]).is_err());
+        assert!(parse_dos(&[(BURST, 10), (BURST, 20)]).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_unknown_param_type() {
+        // An unrecognized parameter type is rejected, rather than being
+        // skipped (which previously left the value bytes unconsumed).
+        assert!(parse_dos(&[(99, 10)]).is_err());
+        assert!(parse_dos(&[(RATE, 10), (99, 10), (BURST, 20)]).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_out_of_range_value() {
+        // Values above i32::MAX do not fit the declared bound, and are now
+        // rejected instead of being silently discarded.
+        assert!(parse_dos(&[(RATE, i32::MAX as u64 + 1)]).is_err());
+        assert!(parse_dos(&[(RATE, u64::MAX)]).is_err());
+    }
+
+    #[test]
+    fn new_rejects_burst_below_rate() {
+        assert!(DosParams::new(Some(20), Some(10)).is_err());
+        // rate == burst, and single-sided values, are fine.
+        assert!(DosParams::new(Some(10), Some(10)).is_ok());
+        assert!(DosParams::new(Some(20), None).is_ok());
+        assert!(DosParams::new(None, Some(10)).is_ok());
+    }
+
+    #[test]
+    fn roundtrip_through_wire() {
+        // A valid DosParams survives an encode/decode round-trip.
+        let original = DosParams::new(Some(7), Some(42)).unwrap();
+        let mut encoded = Vec::new();
+        original.write_body_onto(&mut encoded).unwrap();
+        let mut r = Reader::from_slice_for_test(&encoded[..]);
+        let decoded = DosParams::take_body_from(&mut r).unwrap();
+        assert_eq!(original, decoded);
+    }
 }
