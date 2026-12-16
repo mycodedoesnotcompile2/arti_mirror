@@ -26,6 +26,7 @@
    |                 [retain: the most recent seen (by `published`)]
    |                 [retain: mentioned in most recent consensus doc with our signature]
    |                 [retain: mentioned in our vote for the next period]
+   |                 [try to obtain: any that would be more recent, listed in any valid vote]
    |
    |---------------? uptime stats
    |                 [from stability scanner]
@@ -166,7 +167,7 @@ CREATE TABLE routerdesc (
     docid
     published              Timestamp
     -- Validly signed and timely.
-    -- We only download these.
+    -- Received via: (a) uploads; (b) downloads from peers.
 )
 CREATE TABLE routerdesc_peerstatus (
     routerdesc_sha1         B16U               } UNIQUE
