@@ -12,14 +12,14 @@ spec, etc. as the implementation proceeds.)
 
 The whole authority consists of two parts:
 
- * auth part, which handles routerdescs and generates votes and 
+ * voter: authority part, which handles routerdescs and generates votes and 
    microdescs.
 
- * proxy part, which is a lightly enhanced dirmirror.
+ * authmirror: proxy part, which is a lightly enhanced dirmirror.
  
-Ultimately we expect the dirmirror proxy to be deployed on a separate host,
+Ultimately we expect the authmirror to be deployed on a separate host,
 so that the actual authorities aren't exposed directly.
-The authority part will deal only with parts that are necessary for voting.
+The voter will deal only with things that are necessary for voting.
 
 These two parts will always run as separate instances.
 In the initial version, they'll be combined into the same single
@@ -32,7 +32,7 @@ So, dirauth will reuse as much of the dirmirror code as possible.
 
 ### State management
 
-There will be a sqlite database.
+The voter will have a sqlite database.
 The database will be used for as much state as possible.
 Work will be performed by async tasks.
 
@@ -139,7 +139,7 @@ We will enhance the dirmirror code to be able to pass through such uploads.
 in its own database, and they could be copied to the authority asynchronously,
 giving better DoS resistance etc.)
 
-And, a dirauth proxy dirmirror ought to attempt to maintain copies of
+And, a authmirror ought to attempt to maintain copies of
 recent votes, for transparency etc.
 
 ### voter
