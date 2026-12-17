@@ -129,6 +129,7 @@ cfg_if::cfg_if! {
 
 use std::ffi::OsString;
 use std::fmt::Write;
+use std::process::ExitCode;
 
 semipublic_use! {
     use cfg::{
@@ -141,25 +142,26 @@ semipublic_use! {
     use logging::{LoggingConfig, LoggingConfigBuilder};
 }
 
-use arti_client::TorClient;
 use arti_client::config::default_config_files;
+use arti_client::{TorClient, TorClientConfig};
 use safelog::with_safe_logging_suppressed;
-use tor_config::ConfigurationSources;
 use tor_config::mistrust::BuilderExt as _;
+use tor_config::{ConfigurationSources, ConfigurationTree};
 use tor_rtcompat::ToplevelRuntime;
 
 use anyhow::{Context, Error, Result};
-use clap::{Arg, ArgAction, Command, value_parser};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 #[allow(unused_imports)]
 use tracing::{error, info, instrument, warn};
 
+use crate::logging::LogGuards;
 #[cfg(any(
     feature = "hsc",
     feature = "onion-service-service",
     feature = "onion-service-cli-extra",
 ))]
 use clap::Subcommand as _;
-
+use fs_mistrust::Mistrust;
 #[cfg(feature = "experimental-api")]
 #[cfg_attr(docsrs, doc(cfg(feature = "experimental-api")))]
 pub use subcommands::proxy::run_proxy;
@@ -224,21 +226,22 @@ fn list_enabled_features() -> &'static [&'static str] {
     ]
 }
 
-/// Inner function, to handle a set of CLI arguments and return a single
-/// `Result<()>` for convenient handling.
-///
-/// # ⚠️ Warning! ⚠️
-///
-/// If your program needs to call this function, you are setting yourself up for
-/// some serious maintenance headaches.  See discussion on [`main`] and please
-/// reach out to help us build you a better API.
-///
-/// # Panics
-///
-/// Currently, might panic if wrong arguments are specified.
-#[cfg_attr(feature = "experimental-api", visibility::make(pub))]
-#[instrument(skip_all, level = "trace")]
-fn main_main<I, T>(cli_args: I) -> Result<()>
+/// Inner function, to gather a set of CLI arguments and return a single
+/// `Result<>` with all components necessary for configuring the command to be executed.
+fn gather_config_elements<I, T>(
+    cli_args: I,
+) -> Result<
+    (
+        impl ToplevelRuntime,
+        ArgMatches,
+        ConfigurationSources,
+        ConfigurationTree,
+        ArtiConfig,
+        TorClientConfig,
+        Mistrust,
+    ),
+    Error,
+>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -274,74 +277,74 @@ where
     );
 
     let clap_app = Command::new("Arti")
-            // HACK(eta): clap generates "arti [OPTIONS] <SUBCOMMAND>" for this usage string by
-            //            default, but then fails to parse options properly if you do put them
-            //            before the subcommand.
-            //            We just declare all options as `global` and then require them to be
-            //            put after the subcommand, hence this new usage string.
-            .override_usage("arti <SUBCOMMAND> [OPTIONS]")
-            .arg(
-                Arg::new("config-files")
-                    .short('c')
-                    .long("config")
-                    .action(ArgAction::Set)
-                    .value_name("FILE")
-                    .value_parser(value_parser!(OsString))
-                    .action(ArgAction::Append)
-                    // NOTE: don't forget the `global` flag on all arguments declared at this level!
-                    .global(true)
-                    .help(config_file_help),
-            )
-            .arg(
-                Arg::new("option")
-                    .short('o')
-                    .action(ArgAction::Set)
-                    .value_name("KEY=VALUE")
-                    .action(ArgAction::Append)
-                    .global(true)
-                    .help("Override config file parameters, using TOML-like syntax."),
-            )
-            .arg(
-                Arg::new("loglevel")
-                    .short('l')
-                    .long("log-level")
-                    .global(true)
-                    .action(ArgAction::Set)
-                    .value_name("LEVEL")
-                    .help("Override the log level (usually one of 'trace', 'debug', 'info', 'warn', 'error')."),
-            )
-            .arg(
-                Arg::new("disable-fs-permission-checks")
-                    .long("disable-fs-permission-checks")
-                    .global(true)
-                    .action(ArgAction::SetTrue)
-                    .help("Don't check permissions on the files we use."),
-            )
-            .subcommand(
-                Command::new("proxy")
-                    .about(
-                        "Run Arti in proxy mode, proxying connections through the Tor network.",
-                    )
-                    .arg(
-                        // TODO: Allow a proxy-port alias for this too, once http-connect is stable.
-                        Arg::new("socks-port")
-                            .short('p')
-                            .action(ArgAction::Set)
-                            .value_name("PORT")
-                            .value_parser(clap::value_parser!(u16))
-                            .help(r#"Localhost port to listen on for SOCKS connections (0 means "disabled"; overrides addresses in the config if specified)."#)
-                    )
-                    .arg(
-                        Arg::new("dns-port")
-                            .short('d')
-                            .action(ArgAction::Set)
-                            .value_name("PORT")
-                            .value_parser(clap::value_parser!(u16))
-                            .help(r#"Localhost port to listen on for DNS requests (0 means "disabled"; overrides addresses in the config if specified)."#)
-                    )
-            )
-            .subcommand_required(true)
-            .arg_required_else_help(true);
+        // HACK(eta): clap generates "arti [OPTIONS] <SUBCOMMAND>" for this usage string by
+        //            default, but then fails to parse options properly if you do put them
+        //            before the subcommand.
+        //            We just declare all options as `global` and then require them to be
+        //            put after the subcommand, hence this new usage string.
+        .override_usage("arti <SUBCOMMAND> [OPTIONS]")
+        .arg(
+            Arg::new("config-files")
+                .short('c')
+                .long("config")
+                .action(ArgAction::Set)
+                .value_name("FILE")
+                .value_parser(value_parser!(OsString))
+                .action(ArgAction::Append)
+                // NOTE: don't forget the `global` flag on all arguments declared at this level!
+                .global(true)
+                .help(config_file_help),
+        )
+        .arg(
+            Arg::new("option")
+                .short('o')
+                .action(ArgAction::Set)
+                .value_name("KEY=VALUE")
+                .action(ArgAction::Append)
+                .global(true)
+                .help("Override config file parameters, using TOML-like syntax."),
+        )
+        .arg(
+            Arg::new("loglevel")
+                .short('l')
+                .long("log-level")
+                .global(true)
+                .action(ArgAction::Set)
+                .value_name("LEVEL")
+                .help("Override the log level (usually one of 'trace', 'debug', 'info', 'warn', 'error')."),
+        )
+        .arg(
+            Arg::new("disable-fs-permission-checks")
+                .long("disable-fs-permission-checks")
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help("Don't check permissions on the files we use."),
+        )
+        .subcommand(
+            Command::new("proxy")
+                .about(
+                    "Run Arti in proxy mode, proxying connections through the Tor network.",
+                )
+                .arg(
+                    // TODO: Allow a proxy-port alias for this too, once http-connect is stable.
+                    Arg::new("socks-port")
+                        .short('p')
+                        .action(ArgAction::Set)
+                        .value_name("PORT")
+                        .value_parser(clap::value_parser!(u16))
+                        .help(r#"Localhost port to listen on for SOCKS connections (0 means "disabled"; overrides addresses in the config if specified)."#)
+                )
+                .arg(
+                    Arg::new("dns-port")
+                        .short('d')
+                        .action(ArgAction::Set)
+                        .value_name("PORT")
+                        .value_parser(clap::value_parser!(u16))
+                        .help(r#"Localhost port to listen on for DNS requests (0 means "disabled"; overrides addresses in the config if specified)."#)
+                )
+        )
+        .subcommand_required(true)
+        .arg_required_else_help(true);
 
     // When adding a subcommand, it may be necessary to add an entry in
     // `maint/check-cli-help`, to the function `help_arg`.
@@ -444,18 +447,34 @@ where
     // variable names identically.
     let (matches, cfg_sources, loaded_cfg_tree, config, client_config, log_mistrust) =
         pre_config_logging_ret;
+    Ok((
+        runtime,
+        matches,
+        cfg_sources,
+        loaded_cfg_tree,
+        config,
+        client_config,
+        log_mistrust,
+    ))
+}
 
-    let _log_guards = logging::setup_logging(
-        config.logging(),
-        &log_mistrust,
-        client_config.as_ref(),
-        matches.get_one::<String>("loglevel").map(|s| s.as_str()),
-    )?;
+/// Describes what happened when we tried to execute the user's command.
+enum CommandExecutionResult {
+    /// The command requested by the user was executed.
+    Executed,
+    /// The command requested by the user was not found and could not be executed.
+    NotFound,
+}
 
-    if !config.application().allow_running_as_root {
-        process::exit_if_root();
-    }
-
+/// This step of the main function is executing the user's command once arguments are parsed and config is built.
+fn execute_user_command(
+    runtime: impl ToplevelRuntime,
+    matches: &ArgMatches,
+    cfg_sources: ConfigurationSources,
+    loaded_cfg_tree: ConfigurationTree,
+    config: ArtiConfig,
+    client_config: TorClientConfig,
+) -> Result<CommandExecutionResult> {
     #[cfg(feature = "harden")]
     if !config.application().permit_debugging {
         if let Err(e) = tor_bin_common::process::harden::enable_process_hardening() {
@@ -475,16 +494,17 @@ where
             loaded_cfg_tree,
             config,
             client_config,
-        );
+        )
+        .map(|_| CommandExecutionResult::Executed);
     }
 
     // Check for the optional "keys" and "keys-raw" subcommand.
     cfg_if::cfg_if! {
         if #[cfg(feature = "onion-service-cli-extra")] {
             if let Some(keys_matches) = matches.subcommand_matches("keys") {
-                return subcommands::keys::run(runtime, keys_matches, &config, &client_config);
+                return subcommands::keys::run(runtime, keys_matches, &config, &client_config).map(|_| CommandExecutionResult::Executed);
             } else if let Some(raw_matches) = matches.subcommand_matches("keys-raw") {
-                return subcommands::raw::run(runtime, raw_matches, &client_config);
+                return subcommands::raw::run(runtime, raw_matches, &client_config).map(|_| CommandExecutionResult::Executed);
             }
         }
     }
@@ -493,7 +513,7 @@ where
     cfg_if::cfg_if! {
         if #[cfg(feature = "onion-service-service")] {
             if let Some(hss_matches) = matches.subcommand_matches("hss") {
-                return subcommands::hss::run(runtime, hss_matches, &config, &client_config);
+                return subcommands::hss::run(runtime, hss_matches, &config, &client_config).map(|_| CommandExecutionResult::Executed);
             }
         }
     }
@@ -502,12 +522,73 @@ where
     cfg_if::cfg_if! {
         if #[cfg(feature = "hsc")] {
             if let Some(hsc_matches) = matches.subcommand_matches("hsc") {
-                return subcommands::hsc::run(runtime, hsc_matches, &client_config);
+                return subcommands::hsc::run(runtime, hsc_matches, &client_config).map(|_| CommandExecutionResult::Executed);
             }
         }
     }
 
-    panic!("Subcommand added to clap subcommand list, but not yet implemented");
+    Ok(CommandExecutionResult::NotFound)
+}
+
+/// Inner function, to handle a set of CLI arguments and return a single
+/// `Result<ExitCode>` for convenient handling.
+///
+/// # ⚠️ Warning! ⚠️
+///
+/// If your program needs to call this function, you are setting yourself up for
+/// some serious maintenance headaches.  See discussion on [`main`] and please
+/// reach out to help us build you a better API.
+///
+/// # Panics
+///
+/// Currently, might panic if wrong arguments are specified.
+#[cfg_attr(feature = "experimental-api", visibility::make(pub))]
+#[instrument(skip_all, level = "trace")]
+fn main_main<I, T>(cli_args: I) -> (Option<LogGuards>, Result<ExitCode>)
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let (runtime, matches, cfg_sources, loaded_cfg_tree, config, client_config, log_mistrust) =
+        match gather_config_elements(cli_args) {
+            Ok(elements) => elements,
+            Err(e) => return (None, Err(e)),
+        };
+
+    let log_guards = match logging::setup_logging(
+        config.logging(),
+        &log_mistrust,
+        client_config.as_ref(),
+        matches.get_one::<String>("loglevel").map(|s| s.as_str()),
+    ) {
+        Ok(log_guards) => Some(log_guards),
+        Err(e) => return (None, Err(e)),
+    };
+
+    if !config.application().allow_running_as_root && process::running_as_root() {
+        error!(
+            "You are running Arti as root. You don't need to, and \
+             you probably shouldn't. \
+             To run as root anyway, set application.allow_running_as_root."
+        );
+        return (log_guards, Ok(ExitCode::FAILURE));
+    }
+
+    match execute_user_command(
+        runtime,
+        &matches,
+        cfg_sources,
+        loaded_cfg_tree,
+        config,
+        client_config,
+    ) {
+        Ok(CommandExecutionResult::Executed) => (log_guards, Ok(ExitCode::SUCCESS)),
+        Ok(CommandExecutionResult::NotFound) => {
+            error!("Subcommand added to clap subcommand list, but not yet implemented");
+            (log_guards, Ok(ExitCode::FAILURE))
+        }
+        Err(e) => (log_guards, Err(e)),
+    }
 }
 
 /// Main program, callable directly from a binary crate's `main`
@@ -535,18 +616,34 @@ where
 /// crate, it would be better for all of us if you had a stable interface to that
 /// function. Please reach out to the Arti developers, so we can work together
 /// to get you the stable API you need.
-pub fn main() {
+pub fn main() -> ExitCode {
     match main_main(std::env::args_os()) {
-        Ok(()) => {}
-        Err(e) => {
+        (_log_guards, Ok(exit_code)) => exit_code,
+        (log_guards, Err(e)) => {
             use arti_client::HintableError;
             if let Some(hint) = e.hint() {
-                info!("{}", hint);
+                match log_guards {
+                    Some(_) => info!("{}", hint),
+                    None => eprintln!("{}", hint),
+                };
             }
 
             match e.downcast_ref::<clap::Error>() {
-                Some(clap_err) => clap_err.exit(),
-                None => with_safe_logging_suppressed(|| tor_error::report_and_exit(e)),
+                Some(clap_err) => {
+                    let _ = clap_err.print();
+                    match clap_err.exit_code() {
+                        0 => ExitCode::SUCCESS,
+                        2 => ExitCode::from(2),
+                        unexpected => {
+                            error!("Received an unexpected exit code {}", unexpected);
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                None => {
+                    with_safe_logging_suppressed(|| tor_error::report(e));
+                    ExitCode::from(127)
+                }
             }
         }
     }
