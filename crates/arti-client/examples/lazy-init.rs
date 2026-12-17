@@ -16,15 +16,14 @@
 
 use anyhow::Result;
 use arti_client::{TorClient, TorClientConfig};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tokio_crate as tokio;
 
 use futures::io::{AsyncReadExt, AsyncWriteExt};
-use once_cell::sync::OnceCell;
 use tor_rtcompat::PreferredRuntime;
 
-// TODO MSRV TBD: Replace with OnceLock (#1996)
-static TOR_CLIENT: OnceCell<Arc<TorClient<PreferredRuntime>>> = OnceCell::new();
+static TOR_CLIENT: OnceLock<Arc<TorClient<PreferredRuntime>>> = OnceLock::new();
+static TOR_CLIENT_INIT: Mutex<()> = Mutex::new(());
 
 /// Get a `TorClient` by copying the globally shared client stored in `TOR_CLIENT`.
 /// If that client hasn't been initialized yet, initializes it first.
@@ -34,21 +33,31 @@ static TOR_CLIENT: OnceCell<Arc<TorClient<PreferredRuntime>>> = OnceCell::new();
 /// Errors if called outside a Tokio runtime context, or creating the Tor client
 /// failed.
 pub fn get_tor_client() -> Result<Arc<TorClient<PreferredRuntime>>> {
-    let client = TOR_CLIENT.get_or_try_init(|| -> Result<Arc<TorClient<_>>> {
-        // The client config includes things like where to store persistent Tor network state.
-        // The defaults provided are the same as the Arti standalone application, and save data
-        // to a conventional place depending on operating system (for example, ~/.local/share/arti
-        // on Linux platforms)
-        let config = TorClientConfig::default();
+    if let Some(client) = TOR_CLIENT.get() {
+        return Ok(client.clone());
+    }
 
-        eprintln!("creating unbootstrapped Tor client");
+    let _init_guard = TOR_CLIENT_INIT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(client) = TOR_CLIENT.get() {
+        return Ok(client.clone());
+    }
 
-        // Create an unbootstrapped Tor client. Bootstrapping will happen when the client is used,
-        // since `BootstrapBehavior::OnDemand` is the default.
-        Ok(TorClient::builder()
-            .config(config)
-            .create_unbootstrapped()?)
-    })?;
+    // The client config includes things like where to store persistent Tor network state.
+    // The defaults provided are the same as the Arti standalone application, and save data
+    // to a conventional place depending on operating system (for example, ~/.local/share/arti
+    // on Linux platforms)
+    let config = TorClientConfig::default();
+
+    eprintln!("creating unbootstrapped Tor client");
+
+    // Create an unbootstrapped Tor client. Bootstrapping will happen when the client is used,
+    // since `BootstrapBehavior::OnDemand` is the default.
+    let client = TorClient::builder()
+        .config(config)
+        .create_unbootstrapped()?;
+    let client = TOR_CLIENT.get_or_init(|| client);
 
     Ok(client.clone())
 }
